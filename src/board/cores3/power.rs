@@ -1,4 +1,4 @@
-//! Only change the LCD and touch controls. Keep other rails and expansion outputs intact.
+//! CoreS3 reset, SD supply, backlight, fuel gauge and speaker controls.
 use super::Bus;
 use esp_hal::{delay::Delay, i2c::master::Error};
 
@@ -36,4 +36,38 @@ pub fn reset(bus: &mut Bus) -> Result<(), Error> {
 pub fn backlight(bus: &mut Bus) -> Result<(), Error> {
     bus.write(AXP, &[0x99, 22])?; // DLDO1 2.7 V
     update(bus, AXP, 0x90, DLDO1, DLDO1)
+}
+
+pub fn sd_power(bus: &mut Bus) -> Result<(), Error> {
+    update(bus, AXP, 0x95, 0x1f, 28)?; // ALDO4, 3.3 V
+    update(bus, AXP, 0x90, 8, 8)?;
+    Delay::new().delay_millis(10);
+    Ok(())
+}
+pub fn battery(bus: &mut Bus) -> Option<u8> {
+    let mut value = [0];
+    bus.write_read(AXP, &[0], &mut value).ok()?;
+    if value[0] & 8 == 0 {
+        return None;
+    }
+    bus.write_read(AXP, &[0xa4], &mut value).ok()?;
+    (value[0] <= 100).then_some(value[0])
+}
+
+// AW88298: 16 kHz, 16-bit stereo bus, no boost. See M5Unified CoreS3 speaker callback.
+pub fn speaker(bus: &mut Bus) -> Result<(), Error> {
+    update(bus, AW, 0x02, 4, 4)?;
+    update(bus, AW, 0x04, 4, 0)?;
+    Delay::new().delay_millis(10);
+    for (reg, value) in [
+        (0x61, 0x0673u16),
+        (4, 0x4040),
+        (5, 8),
+        (6, 0x14c3),
+        (0x0c, 0x0064),
+    ] {
+        let [hi, lo] = value.to_be_bytes();
+        bus.write(0x36u8, &[reg, hi, lo])?;
+    }
+    Ok(())
 }

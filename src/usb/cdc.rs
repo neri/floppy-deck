@@ -118,10 +118,6 @@ async fn receive_commands(mut rx: Receiver<'static, UsbDriver>) {
 
 fn run_command(line: &[u8]) {
     match line {
-        b"download" => {
-            log::info!("CDC: rebooting into download mode");
-            system::reboot_to_download_mode();
-        }
         b"reboot" => {
             log::info!("CDC: rebooting");
             system::reboot();

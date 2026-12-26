@@ -1,24 +1,37 @@
-//! All simulated data lives here. No USB, SD, or configuration writes.
-use floppy_deck::ui::{Action, Frame, Targets, Theme, View, meter};
-const ROOT: &[&str] = &[
-    "[TOOLS]",
-    "DOS622.IMG",
-    "WIN311.IMA",
-    "BOOT.IMG",
-    "DATA.IMG",
-    "SETUP.IMG",
-    "NEW001.IMG",
-    "NEW002.IMG",
-    "NEW003.IMG",
-];
-const TOOLS: &[&str] = &[
-    "CHECK.IMG",
-    "RESCUE.IMA",
-    "TEST.IMG",
-    "NEW101.IMG",
-    "NEW102.IMG",
-    "NEW103.IMG",
-];
+//! Touch UI and USB tasks run cooperatively. Do not hold any SD borrow over an await.
+use core::{cell::RefCell, fmt::Write};
+use embassy_time::Instant;
+use embedded_sdmmc::RawFile;
+use floppy_deck::{
+    board::{
+        cores3::{display::Card, sd},
+        system,
+    },
+    config::{self, Config, Defaults, ImagePath},
+    sound::{self, Event},
+    storage::{
+        Disk, bootsector,
+        browser::{Browser, EntryKind, MAX_ENTRIES},
+        image::ImageDisk,
+        ramdisk,
+    },
+    ui::{Action, Frame, Targets, Theme, View, meter},
+    usb::{self, UsbIdentity, command::LinkState},
+};
+use heapless::String;
+
+pub type SharedSd = RefCell<Browser<Card>>;
+pub type Image = ImageDisk<SharedSd>;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Operation {
+    Insert(usize),
+    New,
+    Protect,
+    Download,
+    Eject,
+    Reader,
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Page {
@@ -26,252 +39,582 @@ enum Page {
     Files,
     Menu,
     Info,
-    New,
-    Insert(&'static str),
-    Eject,
-    Reader,
-    Sharing,
+    Confirm(Operation),
+    Waiting(Operation),
+    Flashing,
+    Error(&'static str),
 }
 
-pub struct Mock {
-    page: Page,
-    disk: Option<&'static str>,
-    protected: bool,
-    theme: Theme,
-    folder: usize,
-    created: [usize; 2],
-    offset: usize,
-    volume: usize,
-    real: bool,
-    running: bool,
-    step: u32,
+struct Creation {
+    file: RawFile,
+    block: u32,
 }
-impl Default for Mock {
-    fn default() -> Self {
+
+pub struct Drive {
+    sd: &'static SharedSd,
+    image: &'static RefCell<Image>,
+    pub config: Config,
+    cid: Option<sd::Cid>,
+    page: Page,
+    theme: Theme,
+    offset: usize,
+    name: String<12>,
+    creating: Option<Creation>,
+    chunk: [u8; 4096],
+    info: String<38>,
+    link: LinkState,
+    last_poll: Instant,
+    last_access: Instant,
+    last_meter: Instant,
+    lba: u32,
+    mode: &'static str,
+    pub redraw: bool,
+    meter_dirty: bool,
+    pub battery: Option<u8>,
+    pub audio: bool,
+}
+fn defaults() -> Config {
+    let id = UsbIdentity::DEFAULT;
+    Config::new(&Defaults {
+        usb_mode: "ufi-cbi",
+        usb_vid: id.vid,
+        usb_pid: id.pid,
+        usb_manufacturer: id.manufacturer,
+        usb_product: id.product,
+    })
+}
+
+impl Drive {
+    pub fn new(sd: &'static SharedSd, image: &'static RefCell<Image>) -> Self {
+        let now = Instant::now();
         Self {
+            sd,
+            image,
+            config: defaults(),
+            cid: None,
             page: Page::Drive,
-            disk: Some(ROOT[1]),
-            protected: false,
             theme: Theme::Sky,
-            folder: 0,
-            created: [0; 2],
             offset: 0,
-            volume: 2,
-            real: true,
-            running: true,
-            step: 42,
+            name: String::new(),
+            creating: None,
+            chunk: [0; 4096],
+            info: String::new(),
+            link: LinkState::Detached,
+            last_poll: now,
+            last_access: now,
+            last_meter: now,
+            lba: 0,
+            mode: "IDLE",
+            redraw: true,
+            meter_dirty: false,
+            battery: None,
+            audio: false,
         }
     }
-}
-impl Mock {
-    fn names(&self) -> &'static [&'static str] {
-        if self.folder == 0 { ROOT } else { TOOLS }
+    fn present(&self) -> bool {
+        self.cid.is_some() && self.sd.borrow().device(|d| sd::read_cid(d)) == self.cid
     }
-    fn count(&self) -> usize {
-        self.names().len() - 3 + self.created[self.folder]
+    pub fn mount_card(&mut self) {
+        debug_assert!(self.image.borrow().mounted().is_none());
+        let mut sd = self.sd.borrow_mut();
+        sd.reset();
+        self.redraw = true;
+        self.offset = 0;
+        self.cid = None;
+        if sd.device(|card| sd::initialize(card)).is_none() {
+            return;
+        }
+        let Some(cid) = sd.device(|card| sd::read_cid(card)) else {
+            return;
+        };
+        self.config = defaults();
+        let mut text = [0; config::MAX_LEN];
+        if let Ok(n) = sd.read_root_file(config::FILE_NAME, &mut text) {
+            if n == text.len() {
+                self.page = Page::Error("Config too large");
+                return;
+            }
+            self.config.apply(&text[..n]);
+        }
+        if sd.go_to(&self.config.image_dir).is_err() {
+            self.page = Page::Error("Need MBR FAT16 / FAT32");
+            return;
+        }
+        self.cid = Some(cid);
+        // Mount reads physical blocks via this same RefCell. Release the
+        // directory borrow before ImageDisk walks the FAT chain.
+        drop(sd);
+        let mut disk = self.image.borrow_mut();
+        disk.set_wp_switch(self.config.write_protect);
+        sound::set_volume(self.config.volume);
+        sound::set_speed_emulation(self.config.speed_emulation);
+        if self.config.auto_mount && !self.config.last_image.is_empty() {
+            let selection = self.sd.borrow_mut().find_image(&self.config.last_image);
+            if let Ok(Some(sel)) = selection
+                && disk.mount(&sel.entry, sel.entry.id).is_ok()
+            {
+                sound::post(Event::Insert);
+            } else {
+                self.page = Page::Error("Last image unavailable");
+            }
+        }
+        log::info!(
+            "SD ready: {} entries, inserted={}",
+            self.sd.borrow().entries().len(),
+            disk.mounted().is_some()
+        );
     }
-    pub fn interval(&self) -> u64 {
-        if self.real { 350 } else { 100 }
+    fn save(&self) -> Result<(), &'static str> {
+        if self.cid.is_none() {
+            return Ok(());
+        }
+        if !self.present() {
+            return Err("Card changed");
+        }
+        let mut text = String::new();
+        self.config.write_to(&mut text);
+        self.sd
+            .borrow_mut()
+            .write_root_file(config::FILE_NAME, text.as_bytes())
+            .map_err(|_| "Settings not saved")
+    }
+    fn reset_access(&mut self) {
+        usb::ACTIVITY.reset();
+        self.lba = 0;
+        self.mode = "IDLE";
+        self.redraw = true;
+    }
+    fn eject(&mut self) {
+        self.image.borrow_mut().eject();
+        self.reset_access();
+        sound::post(Event::Eject);
+        self.config.last_image.clear();
+        self.page = Page::Drive;
+    }
+    fn unavailable(&mut self) {
+        self.eject();
+        self.cid = None;
+        self.page = Page::Error("Check SD, retry Files");
+    }
+    fn insert(&mut self, i: usize) -> Result<(), &'static str> {
+        let mut path = ImagePath::new();
+        let selected = {
+            let mut sd = self.sd.borrow_mut();
+            let sel = sd.select_image(sd.entries()[i].clone());
+            sd.image_path(&sel, &mut path)
+                .map_err(|_| "Image not found")?;
+            sel.entry
+        };
+        self.image
+            .borrow_mut()
+            .mount(&selected, selected.id)
+            .map_err(|_| "Cannot mount image")?;
+        self.config.last_image = path;
+        self.reset_access();
+        sound::post(Event::Insert);
+        self.page = Page::Drive;
+        self.save()
+    }
+    // Floppy media can be changed locally even when the host has requested
+    // PREVENT. Keep the same disk for the entire in-flight data phase.
+    fn request(&mut self, op: Operation) -> Result<(), &'static str> {
+        self.redraw = true;
+        if usb::HOST.is_busy() {
+            self.page = Page::Waiting(op);
+            return Ok(());
+        }
+        if matches!(op, Operation::Insert(_) | Operation::New) && !self.present() {
+            self.unavailable();
+            return Ok(());
+        }
+        match op {
+            Operation::Insert(i) => self.insert(i)?,
+            Operation::New => {
+                let file = self
+                    .sd
+                    .borrow_mut()
+                    .create_file(&self.name)
+                    .map_err(|_| "Cannot create image")?;
+                self.creating = Some(Creation { file, block: 0 });
+            }
+            Operation::Protect => {
+                let mut disk = self.image.borrow_mut();
+                let mounted = disk.mounted().ok_or("No disk")?;
+                if mounted.read_only {
+                    return Err("Read-only file");
+                }
+                self.config.write_protect = !disk.wp_switch();
+                disk.set_wp_switch(self.config.write_protect);
+                self.page = Page::Drive;
+                self.save()?;
+            }
+            Operation::Eject => {
+                self.eject();
+                self.save()?;
+            }
+            Operation::Reader => system::reboot_to_reader(),
+            Operation::Download => self.page = Page::Flashing,
+        }
+        Ok(())
     }
     pub fn act(&mut self, a: Action) {
+        if self.creating.is_some() {
+            return;
+        }
+        self.redraw = true;
+        if let Err(msg) = self.handle(a) {
+            self.page = Page::Error(msg);
+        }
+    }
+    fn handle(&mut self, a: Action) -> Result<(), &'static str> {
         use Action::*;
-        self.page = match a {
-            Home => Page::Drive,
-            Menu => Page::Menu,
-            Files => Page::Files,
-            Up if self.folder == 1 => {
-                self.folder = 0;
-                self.offset = 0;
-                Page::Files
+        match a {
+            Home => self.page = Page::Drive,
+            Menu => self.page = Page::Menu,
+            Files => {
+                if self.cid.is_none() {
+                    self.page = Page::Drive;
+                    self.mount_card();
+                    if self.cid.is_none() {
+                        if self.page == Page::Drive {
+                            self.page = Page::Error("Check microSD / FAT");
+                        }
+                        return Ok(());
+                    }
+                }
+                self.page = Page::Files;
             }
-            Up => Page::Drive,
-            Info => Page::Info,
-            Protect => {
-                self.protected = !self.protected;
-                Page::Drive
+            Up => {
+                let mut sd = self.sd.borrow_mut();
+                if sd.is_root() {
+                    self.page = Page::Drive;
+                } else {
+                    sd.leave().map_err(|_| "Cannot open folder")?;
+                    self.offset = 0;
+                }
             }
-            Eject => Page::Eject,
-            New => Page::New,
-            Select(0) if self.folder == 0 => {
-                self.folder = 1;
-                self.offset = 0;
-                Page::Files
+            Prev => self.offset = self.offset.saturating_sub(3),
+            Next => self.offset += 3,
+            Select(i) => {
+                let mut sd = self.sd.borrow_mut();
+                let e = &sd.entries()[i];
+                match e.kind {
+                    EntryKind::Dir | EntryKind::Parent => {
+                        sd.enter(i).map_err(|_| "Cannot open folder")?;
+                        self.offset = 0;
+                    }
+                    _ if e.is_mountable() => self.page = Page::Confirm(Operation::Insert(i)),
+                    _ => return Err("Need 1.44 MB raw image"),
+                }
             }
-            Select(i) => Page::Insert(self.names()[i]),
-            Prev => {
-                self.offset -= 3;
-                Page::Files
+            Protect => return self.request(Operation::Protect),
+            Eject => self.page = Page::Confirm(Operation::Eject),
+            Info => {
+                let mut buf = [0; 512];
+                self.image
+                    .borrow_mut()
+                    .read(0, &mut buf)
+                    .map_err(|_| "Read error")?;
+                let b = bootsector::parse(&buf).unwrap();
+                self.info.clear();
+                let _ = write!(
+                    self.info,
+                    "{} {}B x {} {}",
+                    b.oem_str(),
+                    b.bytes_per_sector,
+                    b.total_sectors,
+                    if b.signature { "55AA" } else { "----" }
+                );
+                self.page = Page::Info;
             }
-            Next => {
-                self.offset += 3;
-                Page::Files
+            New => {
+                let sd = self.sd.borrow();
+                for i in 1..=999 {
+                    self.name.clear();
+                    let _ = write!(self.name, "NEW{i:03}.IMG");
+                    if !sd.entries().iter().any(|e| {
+                        e.name.eq_ignore_ascii_case(&self.name) || {
+                            let mut short = String::<16>::new();
+                            let _ = write!(short, "{}", e.short);
+                            short.eq_ignore_ascii_case(&self.name)
+                        }
+                    }) {
+                        self.page = Page::Confirm(Operation::New);
+                        return Ok(());
+                    }
+                }
+                return Err("No free name");
             }
             Theme => {
                 self.theme = match self.theme {
                     self::Theme::Sky => self::Theme::Orange,
                     self::Theme::Orange => self::Theme::Sky,
                 };
-                Page::Drive
+                self.page = Page::Drive;
             }
             Sound => {
-                self.volume = (self.volume + 1) % 4;
-                Page::Menu
+                if !self.audio {
+                    return Err("Speaker unavailable");
+                }
+                self.config.volume = (self.config.volume + 1) % 4;
+                sound::set_volume(self.config.volume);
+                sound::post(Event::Insert);
+                self.save()?;
             }
             Speed => {
-                self.real = !self.real;
-                Page::Menu
+                self.config.speed_emulation = !self.config.speed_emulation;
+                sound::set_speed_emulation(self.config.speed_emulation);
+                self.save()?;
             }
-            Access => {
-                self.running = !self.running;
-                Page::Drive
+            Reader => self.page = Page::Confirm(Operation::Reader),
+            Download => self.page = Page::Confirm(Operation::Download),
+            Cancel => {
+                self.page = match self.page {
+                    Page::Confirm(op) | Page::Waiting(op) => match op {
+                        Operation::Reader | Operation::Download => Page::Menu,
+                        Operation::Insert(_) | Operation::New => Page::Files,
+                        Operation::Protect | Operation::Eject => Page::Drive,
+                    },
+                    _ => Page::Drive,
+                }
             }
-            Reader => Page::Reader,
-            Cancel => match self.page {
-                Page::New | Page::Insert(_) => Page::Files,
-                Page::Reader => Page::Menu,
-                _ => Page::Drive,
-            },
-            Confirm => match self.page {
-                Page::Insert(name) => {
-                    self.disk = Some(name);
-                    self.protected = false;
-                    self.step = 0;
-                    Page::Drive
+            Confirm => {
+                if let Page::Confirm(op) = self.page {
+                    return self.request(op);
                 }
-                Page::Eject => {
-                    self.disk = None;
-                    self.protected = false;
-                    Page::Drive
-                }
-                Page::New => {
-                    self.created[self.folder] += 1;
-                    self.offset = (self.count() - 1) / 3 * 3;
-                    Page::Files
-                }
-                Page::Reader => Page::Sharing,
-                _ => Page::Drive,
-            },
+            }
         }
+        Ok(())
     }
-    pub fn draw(&self, frame: &mut Frame, targets: &mut Targets) {
-        let mut v = View::new(frame, targets, self.theme);
-        match self.page {
-            Page::Drive => {
-                v.drive(self.disk, self.protected, "USB MOCK", "87%");
-                if self.disk.is_some() {
-                    self.draw_access(frame);
-                }
-            }
-            Page::Files => v.files(
-                if self.folder == 0 {
-                    "/FLOPPY"
-                } else {
-                    "/FLOPPY/TOOLS"
-                },
-                &self.names()[..self.count()],
-                self.offset,
-                self.disk,
-                self.created[self.folder] < 3,
-            ),
-            Page::Menu => v.menu([
-                (
-                    if self.theme == Theme::Sky {
-                        "Theme: Dark"
-                    } else {
-                        "Theme: Light"
-                    },
-                    Action::Theme,
-                ),
-                (
-                    if self.running {
-                        "Pause access"
-                    } else {
-                        "Run access"
-                    },
-                    Action::Access,
-                ),
-                (
-                    ["Sound: Off", "Sound: 1", "Sound: 2", "Sound: 3"][self.volume],
-                    Action::Sound,
-                ),
-                (
-                    if self.real {
-                        "Speed: Real"
-                    } else {
-                        "Speed: Fast"
-                    },
-                    Action::Speed,
-                ),
-                ("SD reader", Action::Reader),
-                ("Drive", Action::Home),
-            ]),
-            Page::Info => v.dialog(
-                "Boot sector",
-                self.disk.unwrap_or("No disk"),
-                "FAT12  512 B/sector  2880 sectors",
-                None,
-            ),
-            Page::New => v.dialog(
-                "New image",
-                self.names()[self.count()],
-                "Blank 1.44 MB / FAT12 (mock)",
-                Some("Create"),
-            ),
-            Page::Insert(name) => v.dialog(
-                "Insert disk",
-                name,
-                if self.disk.is_some() {
-                    "Replace current disk?"
-                } else {
-                    "1.44 MB  2HD"
-                },
-                Some("Insert"),
-            ),
-            Page::Eject => v.dialog(
-                "Eject disk",
-                self.disk.unwrap_or("No disk"),
-                "Eject this disk?",
-                Some("Eject"),
-            ),
-            Page::Reader => v.dialog(
-                "SD reader",
-                "Switch to SD reader?",
-                "Simulation only",
-                Some("Switch"),
-            ),
-            Page::Sharing => v.dialog(
-                "SD reader",
-                "SD reader (mock)",
-                "No data is transferred",
-                None,
-            ),
-        }
+    pub fn flashing(&self) -> bool {
+        self.page == Page::Flashing
     }
-    fn draw_access(&self, frame: &mut Frame) {
-        let n = self.step;
-        let track = 79 - (n % 158).abs_diff(79);
-        let mode = if !self.running {
-            "IDLE"
-        } else if !self.protected && n % 16 >= 13 {
-            "WRITE"
-        } else {
-            "READ"
+    pub fn creating(&self) -> bool {
+        self.creating.is_some()
+    }
+    fn step_create(&mut self) {
+        let Some(c) = self.creating.as_mut() else {
+            return;
         };
-        meter(
-            frame,
-            self.theme,
-            track as u8,
-            (n % 2) as u8,
-            (n % 18 + 1) as u8,
-            mode,
-        );
-    }
-    pub fn advance(&mut self, frame: &mut Frame) -> bool {
-        if self.page != Page::Drive || self.disk.is_none() || !self.running {
-            return false;
+        if self.last_access.elapsed().as_millis() < 100 {
+            return;
         }
-        self.step = self.step.wrapping_add(1);
-        self.draw_access(frame);
-        true
+        for (i, sector) in self.chunk.chunks_exact_mut(512).enumerate() {
+            ramdisk::blank_sector(c.block + i as u32, sector);
+        }
+        let mut sd = self.sd.borrow_mut();
+        let result = sd.write_open_file(c.file, &self.chunk);
+        c.block += 8;
+        if result.is_err() || c.block == 2880 {
+            let closed = sd.close_created_file(c.file);
+            self.creating = None;
+            self.redraw = true;
+            self.page = if result.and(closed).is_ok() {
+                let i = sd
+                    .entries()
+                    .iter()
+                    .position(|e| e.name.eq_ignore_ascii_case(&self.name))
+                    .unwrap_or(0);
+                self.offset = i / 3 * 3;
+                Page::Files
+            } else {
+                self.offset = 0;
+                Page::Error("Create failed - check SD")
+            };
+        } else if c.block.is_multiple_of(144) {
+            self.redraw = true;
+        }
+    }
+    pub fn tick(&mut self) {
+        let link = usb::HOST.link_state();
+        if self.link != link {
+            self.link = link;
+            self.redraw |= self.page == Page::Drive;
+        }
+        if let Some(activity) = usb::ACTIVITY.try_take() {
+            self.last_access = Instant::now();
+            self.lba = activity.lba;
+            self.mode = if activity.write { "WRITE" } else { "READ" };
+            self.meter_dirty = true;
+        } else if self.mode != "IDLE" && self.last_access.elapsed().as_millis() >= 500 {
+            self.mode = "IDLE";
+            self.meter_dirty = true;
+        }
+        if usb::HOST.is_busy() {
+            return;
+        }
+        if self.creating() {
+            self.step_create();
+            return;
+        }
+        if self.cid.is_some() && self.last_poll.elapsed().as_millis() >= 800 {
+            self.last_poll = Instant::now();
+            if !self.present() {
+                self.unavailable();
+                return;
+            }
+        }
+        if self.image.borrow_mut().take_io_error() {
+            self.unavailable();
+        } else {
+            // Consume an eject for the old medium before mounting a replacement.
+            let pending = self.page;
+            if usb::HOST.take_eject_request() && self.image.borrow().mounted().is_some() {
+                self.eject();
+                if let Err(msg) = self.save() {
+                    self.page = Page::Error(msg);
+                    return;
+                }
+                if matches!(
+                    pending,
+                    Page::Waiting(Operation::Protect | Operation::Eject)
+                ) {
+                    return;
+                }
+            }
+            if let Page::Waiting(op) = pending
+                && let Err(msg) = self.request(op)
+            {
+                self.page = Page::Error(msg);
+            }
+        }
+    }
+    pub fn draw(&mut self, frame: &mut Frame, targets: &mut Targets) -> Option<(u16, u16)> {
+        let disk = self.image.borrow();
+        let mounted = disk.mounted();
+        let name = mounted.map(|d| d.name.as_str());
+        let full = self.redraw;
+        if full {
+            self.redraw = false;
+            let mut v = View::new(frame, targets, self.theme);
+            if let Some(c) = &self.creating {
+                v.progress(&self.name, c.block * 100 / 2880);
+            } else {
+                match self.page {
+                    Page::Drive => {
+                        let mut battery = String::<6>::new();
+                        if let Some(b) = self.battery {
+                            let _ = write!(battery, "{b}%");
+                        }
+                        v.drive(
+                            name,
+                            disk.write_protected(),
+                            match self.link {
+                                LinkState::Ready => "USB PC",
+                                LinkState::Detached => "USB --",
+                                LinkState::Suspended => "USB Zz",
+                            },
+                            &battery,
+                        );
+                        if self.cid.is_none() {
+                            v.notice("Check SD / tap Files to retry");
+                        }
+                    }
+                    Page::Files => {
+                        let sd = self.sd.borrow();
+                        v.files(
+                            &sd.path_string(),
+                            sd.entries(),
+                            self.offset,
+                            mounted.map(|d| d.id),
+                            !sd.truncated() && sd.entries().len() < MAX_ENTRIES,
+                        );
+                    }
+                    Page::Menu => v.menu([
+                        (
+                            if self.theme == Theme::Sky {
+                                "Theme: Dark"
+                            } else {
+                                "Theme: Light"
+                            },
+                            Action::Theme,
+                        ),
+                        ("Download", Action::Download),
+                        (
+                            if self.audio {
+                                ["Sound: Off", "Sound: 1", "Sound: 2", "Sound: 3"]
+                                    [self.config.volume as usize]
+                            } else {
+                                "Sound: N/A"
+                            },
+                            Action::Sound,
+                        ),
+                        (
+                            if self.config.speed_emulation {
+                                "Speed: Real"
+                            } else {
+                                "Speed: Fast"
+                            },
+                            Action::Speed,
+                        ),
+                        ("SD reader", Action::Reader),
+                        ("Drive", Action::Home),
+                    ]),
+                    Page::Confirm(Operation::New) => v.dialog(
+                        "New image",
+                        &self.name,
+                        "Blank FAT12 / 1.44 MB",
+                        Some("Create"),
+                    ),
+                    Page::Confirm(Operation::Insert(i)) => v.dialog(
+                        "Insert disk",
+                        &self.sd.borrow().entries()[i].name,
+                        if mounted.is_some() {
+                            "Replace current disk?"
+                        } else {
+                            "1.44 MB  2HD"
+                        },
+                        Some("Insert"),
+                    ),
+                    Page::Info => {
+                        v.dialog("Boot sector", name.unwrap_or("No disk"), &self.info, None)
+                    }
+                    Page::Confirm(Operation::Eject) => v.dialog(
+                        "Eject disk",
+                        name.unwrap_or("No disk"),
+                        "Eject this disk?",
+                        Some("Eject"),
+                    ),
+                    Page::Flashing => v.download_mode(),
+                    Page::Waiting(op) => v.wait_for_usb(match op {
+                        Operation::Insert(_) => "Insert disk",
+                        Operation::New => "New image",
+                        Operation::Protect => "Write protection",
+                        Operation::Eject => "Eject disk",
+                        Operation::Reader => "SD reader",
+                        Operation::Download => "Download",
+                    }),
+                    Page::Confirm(Operation::Protect) => {
+                        unreachable!("Protection toggles directly")
+                    }
+                    Page::Confirm(Operation::Download) => v.dialog(
+                        "Download",
+                        "Reboot for flashing?",
+                        "USB floppy will disconnect",
+                        Some("Reboot"),
+                    ),
+                    Page::Confirm(Operation::Reader) => v.dialog(
+                        "SD reader",
+                        "Share entire SD card?",
+                        "PC can read and write all blocks",
+                        Some("Restart"),
+                    ),
+                    Page::Error(s) => v.dialog("Floppy Deck", s, "", None),
+                }
+            }
+        }
+        if self.page == Page::Drive
+            && let Some(d) = mounted
+            && (full || self.meter_dirty && self.last_meter.elapsed().as_millis() >= 70)
+        {
+            let (track, head, sector) = d.geometry.chs(self.lba);
+            meter(frame, self.theme, track as u8, head, sector, self.mode);
+            self.meter_dirty = false;
+            self.last_meter = Instant::now();
+            if !full {
+                return Some((128, 180));
+            }
+        }
+        full.then_some((0, 240))
     }
 }

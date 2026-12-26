@@ -6,8 +6,10 @@ use esp_hal::{
     time::Rate,
 };
 
+pub mod audio;
 pub mod display;
 pub mod power;
+pub mod sd;
 pub mod touch;
 
 pub type Bus = I2c<'static, Blocking>;

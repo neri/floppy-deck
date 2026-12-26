@@ -140,7 +140,7 @@ pub(crate) fn end(state: State) {
 }
 
 /// Called from the application loop and just before the CBI task discards old IN data.
-pub(crate) fn sample() {
+pub fn sample() {
     let bulk = BULK.endpoint.load(Relaxed) as usize;
     let interrupt = INTERRUPT.endpoint.load(Relaxed) as usize;
     if bulk == 0 && interrupt == 0 {
