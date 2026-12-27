@@ -8,7 +8,7 @@ use heapless::{String, Vec};
 
 use super::browser::{Entry, EntryKind, NAME_LEN};
 use super::fat::{self, BLOCK, BlockReader, Extent, FatError, MAX_EXTENTS};
-use super::geometry::Geometry;
+use super::geometry::{FORMATS, Geometry};
 use super::{Disk, DiskError};
 
 /// Raw SD block reads/writes.
@@ -29,10 +29,17 @@ pub struct EntryId {
 pub enum MountError {
     /// File that cannot be inserted (folder, unsupported size, etc.).
     NotMountable,
+    InvalidSignature,
     /// SD read failed.
     Io,
     /// Unexpected file system or cluster chain.
     Fat(FatError),
+}
+
+// The sector fits in the space otherwise reserved for the extent list.
+enum Backing {
+    Raw(Vec<Extent, MAX_EXTENTS>),
+    BootSector([u8; BLOCK]),
 }
 
 /// The inserted image.
@@ -40,19 +47,26 @@ pub struct MountedImage {
     pub name: String<NAME_LEN>,
     pub id: EntryId,
     pub geometry: Geometry,
-    /// The file has the read-only attribute.
+    /// Fixed protection from the file attribute or the image type.
     pub read_only: bool,
-    extents: Vec<Extent, MAX_EXTENTS>,
+    backing: Backing,
 }
 
 impl MountedImage {
+    pub fn is_boot_sector(&self) -> bool {
+        matches!(self.backing, Backing::BootSector(_))
+    }
+
     /// Whether it is physically contiguous (not fragmented).
     pub fn is_contiguous(&self) -> bool {
-        self.extents.len() <= 1
+        self.extent_count() <= 1
     }
 
     pub fn extent_count(&self) -> usize {
-        self.extents.len()
+        match &self.backing {
+            Backing::Raw(extents) => extents.len(),
+            Backing::BootSector(_) => 1,
+        }
     }
 }
 
@@ -130,7 +144,7 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
         self.mounted.as_ref()
     }
 
-    /// Whether it is actually write-protected (switch, or the file's read-only attribute).
+    /// Whether it is actually write-protected (switch or fixed protection).
     pub fn is_write_protected(&self) -> bool {
         self.wp_switch || self.mounted.as_ref().is_some_and(|m| m.read_only)
     }
@@ -152,13 +166,37 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
 
     /// Insert an entry from the listing. Replaces any currently inserted image.
     pub fn mount(&mut self, entry: &Entry, id: EntryId) -> Result<(), MountError> {
-        let EntryKind::Image(Some(format)) = entry.kind else {
-            return Err(MountError::NotMountable);
+        let (geometry, backing, count) = match entry.kind {
+            EntryKind::BootSector if entry.size == BLOCK as u32 => {
+                let mut sector = [0; BLOCK];
+                self.read_file_head(id, &mut sector)?;
+                if sector[510..] != [0x55, 0xaa] {
+                    return Err(MountError::InvalidSignature);
+                }
+                (FORMATS[0].geometry, Backing::BootSector(sector), 0)
+            }
+            EntryKind::Image(Some(format))
+                if format.supported && entry.size == format.geometry.total_bytes() =>
+            {
+                let extents = self.raw_extents(id, entry.size)?;
+                (format.geometry, Backing::Raw(extents), entry.size as usize / BLOCK)
+            }
+            _ => return Err(MountError::NotMountable),
         };
-        if !format.supported {
-            return Err(MountError::NotMountable);
-        }
+        self.cached_blocks = 0;
+        self.cache_target = if count <= self.cache.len() { count } else { 0 };
+        self.mounted = Some(MountedImage {
+            name: entry.name.clone(),
+            id,
+            geometry,
+            read_only: entry.read_only || matches!(backing, Backing::BootSector(_)),
+            backing,
+        });
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
 
+    fn raw_extents(&self, id: EntryId, size: u32) -> Result<Vec<Extent, MAX_EXTENTS>, MountError> {
         // Read the directory entry directly to get the starting cluster
         let reader = Reader(self.sd);
         let mut dir = [0u8; BLOCK];
@@ -168,23 +206,7 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
         let cluster = fat::first_cluster(raw);
 
         let layout = fat::read_layout(&reader).map_err(MountError::Fat)?;
-        let extents = fat::file_extents(&reader, &layout, cluster, entry.size).map_err(MountError::Fat)?;
-
-        if entry.size != format.geometry.total_bytes() {
-            return Err(MountError::NotMountable);
-        }
-        let count = entry.size as usize / BLOCK;
-        self.cached_blocks = 0;
-        self.cache_target = if count <= self.cache.len() { count } else { 0 };
-        self.mounted = Some(MountedImage {
-            name: entry.name.clone(),
-            id,
-            geometry: format.geometry,
-            read_only: entry.read_only,
-            extents,
-        });
-        self.generation = self.generation.wrapping_add(1);
-        Ok(())
+        fat::file_extents(&reader, &layout, cluster, size).map_err(MountError::Fat)
     }
 
     fn clear_cache(&mut self) {
@@ -204,7 +226,10 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
         }
         let m = self.mounted.as_ref().ok_or(DiskError::NoMedium)?;
         let mut offset = self.cached_blocks;
-        for extent in &m.extents {
+        let Backing::Raw(extents) = &m.backing else {
+            return Err(DiskError::Read);
+        };
+        for extent in extents {
             if offset >= extent.blocks as usize {
                 offset -= extent.blocks as usize;
                 continue;
@@ -238,7 +263,10 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
         if lba >= m.geometry.total_sectors() {
             return Err(DiskError::Read);
         }
-        let block = fat::map_block(&m.extents, lba * per_sector + k).ok_or(DiskError::Read)?;
+        let Backing::Raw(extents) = &m.backing else {
+            return Err(DiskError::Read);
+        };
+        let block = fat::map_block(extents, lba * per_sector + k).ok_or(DiskError::Read)?;
         Ok((block, m))
     }
 }
@@ -260,6 +288,14 @@ impl<R: RawBlocks + 'static> Disk for ImageDisk<R> {
         let m = self.mounted.as_ref().ok_or(DiskError::NoMedium)?;
         if lba >= m.geometry.total_sectors() || buf.len() != usize::from(m.geometry.bytes_per_sector) {
             return Err(DiskError::Read);
+        }
+        if let Backing::BootSector(sector) = &m.backing {
+            if lba == 0 {
+                buf.copy_from_slice(sector);
+            } else {
+                buf.fill(0);
+            }
+            return Ok(());
         }
         let blocks = buf.len() / BLOCK;
         let first = lba as usize * blocks;

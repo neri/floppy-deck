@@ -31,6 +31,8 @@ pub enum EntryKind {
     /// The parent folder ("..").
     Parent,
     Dir,
+    /// Single-sector candidate. Check the signature on insert.
+    BootSector,
     /// Image file. `None` if the size is not in the format list.
     Image(Option<&'static Format>),
 }
@@ -52,7 +54,8 @@ pub struct Entry {
 impl Entry {
     /// Whether it is an insertable image.
     pub fn is_mountable(&self) -> bool {
-        matches!(self.kind, EntryKind::Image(Some(f)) if f.supported)
+        self.kind == EntryKind::BootSector
+            || matches!(self.kind, EntryKind::Image(Some(f)) if f.supported)
     }
 }
 
@@ -324,7 +327,7 @@ where
                 }
                 result
             }
-            EntryKind::Image(_) => Ok(()),
+            EntryKind::BootSector | EntryKind::Image(_) => Ok(()),
         }
     }
 
@@ -511,10 +514,14 @@ fn to_entry(de: &DirEntry, long: Option<&str>) -> Option<Entry> {
         EntryKind::Dir
     } else {
         let ext = de.name.extension();
-        if !(ext.eq_ignore_ascii_case(b"IMG") || ext.eq_ignore_ascii_case(b"IMA")) {
+        let raw = ext.eq_ignore_ascii_case(b"IMG") || ext.eq_ignore_ascii_case(b"IMA");
+        if de.size == BLOCK as u32 && (raw || ext.eq_ignore_ascii_case(b"BIN")) {
+            EntryKind::BootSector
+        } else if raw {
+            EntryKind::Image(geometry::detect(de.size))
+        } else {
             return None;
         }
-        EntryKind::Image(geometry::detect(de.size))
     };
 
     let mut name: String<NAME_LEN> = String::new();
@@ -549,7 +556,7 @@ fn sort_key(e: &Entry) -> u8 {
     match e.kind {
         EntryKind::Parent => 0,
         EntryKind::Dir => 1,
-        EntryKind::Image(_) => 2,
+        EntryKind::BootSector | EntryKind::Image(_) => 2,
     }
 }
 

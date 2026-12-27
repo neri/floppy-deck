@@ -172,7 +172,13 @@ impl<'a> View<'a> {
         self.label(52, 23, title, LARGE, self.c.ink);
         self.fill(rect(0, 47, 320, 1), self.c.track);
     }
-    pub fn drive(&mut self, disk: Option<&str>, protected: bool, link: &str, battery: &str) {
+    pub fn drive(
+        &mut self,
+        disk: Option<&crate::storage::image::MountedImage>,
+        protected: bool,
+        link: &str,
+        battery: &str,
+    ) {
         use Action::*;
         let c = self.c;
         self.label(14, 23, "Floppy Deck", SMALL, c.title);
@@ -195,14 +201,16 @@ impl<'a> View<'a> {
         self.label(
             85,
             76,
-            &LARGE.fit(disk.unwrap_or("No disk"), 190),
+            &LARGE.fit(disk.map_or("No disk", |d| d.name.as_str()), 190),
             LARGE,
             c.ink,
         );
         self.label(
             85,
             103,
-            if disk.is_some() {
+            if disk.is_some_and(|d| d.is_boot_sector()) {
+                "BOOT  512 B  1.44M"
+            } else if disk.is_some() {
                 "1.44M  2HD  80/2/18"
             } else {
                 "Select an image"
@@ -235,7 +243,7 @@ impl<'a> View<'a> {
             } else {
                 icon!("lock-open")
             },
-            disk.map(|_| Protect),
+            disk.filter(|d| !d.is_boot_sector()).map(|_| Protect),
             false,
         );
         self.button(

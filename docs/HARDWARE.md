@@ -9,6 +9,8 @@
 5. メニューでテーマ、音量、速度を変更する。音量、速度、書き込み保護、前回のイメージは SD のルートの FLPDECK.CFG に保存する。RO は USB からイメージへの書き込みを防ぐ。設定ファイルの更新は行われる。
 6. SD reader は確認後に再起動し、パーティションテーブルを含むカード全体を PC に読み書き可能な状態で公開する。PC で安全に取り出してから Back → Restart で戻る。
 
+**Boot Sector Image** は 512 バイトの `.img`、`.ima`、`.bin` を FLOPPY に置き、通常と同じ手順で挿入する。末尾が `55 AA` でない場合は挿入せず、交換前のディスクを維持する。BPB は不要。画面に BOOT と RO が表示され、PC からは書き込み禁止の 1.44 MB フロッピーとして見える。ゲームが保存領域を必要とする場合は、通常の 1.44 MB イメージの先頭に配置する。
+
 **SD reader はメンテナンス用の補助機能です。** イメージを数枚追加したり、`FLPDECK.CFG` を編集したりするときに使えます。CoreS3 の ESP32-S3 は [USB Full Speed](https://docs.espressif.com/projects/esp-iot-solution/en/latest/usb/usb_overview/usb_otg.html) が上限です。12 Mbps はバスの理論値で、実際のファイル転送速度はさらに低くなります。一般的な USB カードリーダーより転送が遅く、日常的な利用には向きません。普段の作業や大量のファイル転送には専用のカードリーダーをお使いください。
 
 設定の既定値は image_dir=/FLOPPY、auto_mount=1、usb_mode=ufi-cbi。

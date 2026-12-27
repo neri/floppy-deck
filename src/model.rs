@@ -12,7 +12,7 @@ use floppy_deck::{
     storage::{
         Disk, bootsector,
         browser::{Browser, EntryKind, MAX_ENTRIES},
-        image::ImageDisk,
+        image::{ImageDisk, MountError},
         ramdisk,
     },
     ui::{Action, Frame, Targets, Theme, View, meter},
@@ -211,7 +211,10 @@ impl Drive {
         self.image
             .borrow_mut()
             .mount(&selected, selected.id)
-            .map_err(|_| "Cannot mount image")?;
+            .map_err(|err| match err {
+                MountError::InvalidSignature => "Missing 55 AA signature",
+                _ => "Cannot mount image",
+            })?;
         self.config.last_image = path;
         self.reset_access();
         sound::post(Event::Insert);
@@ -307,17 +310,19 @@ impl Drive {
                         self.offset = 0;
                     }
                     _ if e.is_mountable() => self.page = Page::Confirm(Operation::Insert(i)),
-                    _ => return Err("Need 1.44 MB raw image"),
+                    _ => return Err("Need 1.44 MB or 512 B"),
                 }
             }
             Protect => return self.request(Operation::Protect),
             Eject => self.page = Page::Confirm(Operation::Eject),
             Info => {
+                let mut disk = self.image.borrow_mut();
+                if disk.mounted().is_some_and(|d| d.is_boot_sector()) {
+                    self.page = Page::Info;
+                    return Ok(());
+                }
                 let mut buf = [0; 512];
-                self.image
-                    .borrow_mut()
-                    .read(0, &mut buf)
-                    .map_err(|_| "Read error")?;
+                disk.read(0, &mut buf).map_err(|_| "Read error")?;
                 let b = bootsector::parse(&buf).unwrap();
                 self.info.clear();
                 let _ = write!(
@@ -550,7 +555,7 @@ impl Drive {
                             let _ = write!(battery, "{b}%");
                         }
                         v.drive(
-                            name,
+                            mounted,
                             disk.write_protected(),
                             match self.link {
                                 LinkState::Ready => "USB PC",
@@ -612,15 +617,32 @@ impl Drive {
                     Page::Loading(i) => {
                         v.loading(&self.sd.borrow().entries()[i].name);
                     }
-                    Page::Confirm(Operation::Insert(i)) => v.dialog(
-                        "Insert disk",
-                        &self.sd.borrow().entries()[i].name,
-                        if mounted.is_some() {
-                            "Replace current disk?"
-                        } else {
-                            "1.44 MB  2HD"
-                        },
-                        Some("Insert"),
+                    Page::Confirm(Operation::Insert(i)) => {
+                        let sd = self.sd.borrow();
+                        let entry = &sd.entries()[i];
+                        let boot = entry.kind == EntryKind::BootSector;
+                        v.dialog(
+                            if boot {
+                                "Boot Sector Image"
+                            } else {
+                                "Insert disk"
+                            },
+                            &entry.name,
+                            if mounted.is_some() {
+                                "Replace current disk?"
+                            } else if boot {
+                                "512 B   Virtual 1.44 MB   RO"
+                            } else {
+                                "1.44 MB  2HD"
+                            },
+                            Some("Insert"),
+                        );
+                    }
+                    Page::Info if mounted.is_some_and(|d| d.is_boot_sector()) => v.dialog(
+                        "Boot Sector Image",
+                        name.unwrap_or_default(),
+                        "512 B   Virtual 1.44M   55 AA   Fixed RO",
+                        None,
                     ),
                     Page::Info => {
                         v.dialog("Boot sector", name.unwrap_or("No disk"), &self.info, None)
