@@ -60,6 +60,9 @@ impl Handler for CbiControl {
             return Some(OutResponse::Rejected);
         }
         let len = data.len().min(16);
+        // Linux probes ATA IDENTIFY through ATA PASS-THROUGH(12) on attach.
+        // Reject it at ADSC: acknowledging it leaves the host waiting for
+        // a Bulk IN payload that UFI cannot supply, leading to a bus reset.
         let status_token = (data.len() == 12
             && matches!(
                 data[0],
@@ -67,6 +70,7 @@ impl Handler for CbiControl {
                     | command::op::READ_CAPACITY_10
                     | command::op::MODE_SENSE_10
                     | command::op::READ_10
+                    | command::op::ATA_PASS_THROUGH_12
             ))
         .then(control_status::defer);
         let mut cmd = AdscCommand { cb: [0; 16], len, status_token };
@@ -196,7 +200,10 @@ impl<'d, D: Driver<'d>> Cbi<'d, D> {
         let outcome = self.pipe.prepare(processor, disk, cb);
         if let Some(token) = cmd.status_token {
             let stall = !outcome.ok
-                && matches!(processor.sense(), Sense::MEDIUM_CHANGED | Sense::NOT_READY_NO_MEDIUM);
+                && matches!(
+                    processor.sense(),
+                    Sense::MEDIUM_CHANGED | Sense::NOT_READY_NO_MEDIUM | Sense::INVALID_COMMAND
+                );
             let delivered = control_status::reply(token, stall);
             // A stalled or abandoned ADSC has neither a bulk data phase nor a completion interrupt.
             if stall || !delivered {

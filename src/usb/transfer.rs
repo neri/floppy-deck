@@ -170,7 +170,7 @@ impl<'d, D: Driver<'d>> DataPipe<'d, D> {
                             break;
                         }
                         let t1 = now_us();
-                        send(&mut self.ep_in, &self.buf[..len]).await?;
+                        super::bulk_in::send(&mut self.ep_in, &self.buf[..len]).await?;
                         sd_us = sd_us.wrapping_add(t1.wrapping_sub(t0));
                         usb_us = usb_us.wrapping_add(now_us().wrapping_sub(t1));
                         count += n;

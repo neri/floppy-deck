@@ -319,6 +319,31 @@ impl<'a> View<'a> {
         self.centered(174, "Flash firmware from PC", BODY, c.ink);
         self.centered(212, "Keep USB connected", SMALL, c.dim);
     }
+    pub fn loading(&mut self, name: &str) {
+        let c = self.c;
+        icon!("device-floppy").draw(self.frame, Point::new(160, 42), c.title, c.bg);
+        self.centered(82, "Loading disk...", LARGE, c.ink);
+        self.centered(116, &BODY.fit(name, 288), BODY, c.title);
+        self.centered(208, "Keep SD card inserted", SMALL, c.dim);
+    }
+    pub fn loading_bar(frame: &mut Frame, theme: Theme, percent: u32) {
+        use core::fmt::Write;
+        let c = theme.colors();
+        let mut text = heapless::String::<4>::new();
+        let _ = write!(text, "{percent}%");
+        frame.fill_solid(&rect(24, 144, 272, 40), c.bg).unwrap();
+        frame.fill_solid(&rect(24, 144, 272, 8), c.track).unwrap();
+        frame
+            .fill_solid(&rect(24, 144, 272 * percent / 100, 8), c.accent)
+            .unwrap();
+        SMALL.draw(
+            frame,
+            Point::new(160 - SMALL.width(&text) / 2, 171),
+            &text,
+            c.ink,
+            c.bg,
+        );
+    }
     pub fn progress(&mut self, name: &str, percent: u32) {
         self.label(16, 60, "Creating FAT12 disk", LARGE, self.c.ink);
         self.label(16, 100, &BODY.fit(name, 288), BODY, self.c.title);

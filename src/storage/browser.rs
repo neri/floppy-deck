@@ -586,6 +586,16 @@ where
         })
     }
 
+    fn read_run(&self, lba: u32, blocks: &mut [Block]) -> Result<(), DiskError> {
+        let browser = self.try_borrow().map_err(|_| DiskError::Read)?;
+        browser.device(|dev| {
+            dev.read(blocks, BlockIdx(lba)).map_err(|e| {
+                log::warn!("SD cache read error (block {}, count {}): {:?}", lba, blocks.len(), e);
+                DiskError::Read
+            })
+        })
+    }
+
     fn write_block(&self, lba: u32, buf: &[u8; BLOCK]) -> Result<(), DiskError> {
         let browser = self.try_borrow().map_err(|_| DiskError::Write)?;
         browser.device(|dev| {

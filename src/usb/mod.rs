@@ -15,6 +15,7 @@ use esp_hal::usb::otg::embassy_usb_device::{Config as OtgConfig, Driver};
 use static_cell::StaticCell;
 
 pub mod bot;
+mod bulk_in;
 pub mod cbi;
 #[cfg(feature = "dev-cdc")]
 pub mod cdc;
@@ -227,6 +228,8 @@ fn release_usb_serial_jtag_pulls() {
 
 /// Build the USB device. Call only once.
 pub fn build(usb: USB_FS<'static>, dp: GPIO20<'static>, dm: GPIO19<'static>, mode: UsbMode, id: &UsbIdentity) -> UsbParts {
+    use embassy_usb::driver::Endpoint;
+    static READ_FIFO: StaticCell<bulk_in::ReadFifo> = StaticCell::new();
     static EP_OUT_BUFFER: StaticCell<[u8; 1024]> = StaticCell::new();
     static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
     static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
@@ -280,6 +283,7 @@ pub fn build(usb: USB_FS<'static>, dp: GPIO20<'static>, dm: GPIO19<'static>, mod
     let mut alt = interface.alt_setting(0x08, subclass, protocol, None);
     let ep_out = alt.endpoint_bulk_out(None, transfer::MAX_PACKET as u16);
     let ep_in = alt.endpoint_bulk_in(None, transfer::MAX_PACKET as u16);
+    let bulk_index = ep_in.info().addr.index();
     let msc = match mode {
         UsbMode::UfiCbi => {
             // The completion interrupt is 2 bytes. Poll every 1ms to reduce latency
@@ -302,6 +306,7 @@ pub fn build(usb: USB_FS<'static>, dp: GPIO20<'static>, dm: GPIO19<'static>, mod
         CdcAcmClass::new(&mut builder, CDC_STATE.init(State::new()), 64)
     };
 
+    builder.handler(READ_FIFO.init(bulk_in::ReadFifo(bulk_index)));
     UsbParts {
         device: builder.build(),
         msc,

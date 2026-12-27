@@ -42,7 +42,9 @@ embassy-usb     = { version = "0.6.0", default-features = false, features = ["lo
 embassy-usb-synopsys-otg = { version = "0.4.0", default-features = false }
 
 [features]
-default = []
+default = ["image-cache"]
+# Cache the mounted floppy in CoreS3 PSRAM with write-through to SD.
+image-cache = []
 # Development: add CDC-ACM to USB (log output, reboot command). Enable with `--features dev-cdc`
 dev-cdc = []
 

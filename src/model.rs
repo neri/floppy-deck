@@ -41,6 +41,7 @@ enum Page {
     Info,
     Confirm(Operation),
     Waiting(Operation),
+    Loading(usize),
     Flashing,
     Error(&'static str),
 }
@@ -60,6 +61,7 @@ pub struct Drive {
     offset: usize,
     name: String<12>,
     creating: Option<Creation>,
+    shown_percent: Option<u32>,
     chunk: [u8; 4096],
     info: String<38>,
     link: LinkState,
@@ -97,6 +99,7 @@ impl Drive {
             offset: 0,
             name: String::new(),
             creating: None,
+            shown_percent: None,
             chunk: [0; 4096],
             info: String::new(),
             link: LinkState::Detached,
@@ -223,12 +226,12 @@ impl Drive {
             self.page = Page::Waiting(op);
             return Ok(());
         }
-        if matches!(op, Operation::Insert(_) | Operation::New) && !self.present() {
+        if op == Operation::New && !self.present() {
             self.unavailable();
             return Ok(());
         }
         match op {
-            Operation::Insert(i) => self.insert(i)?,
+            Operation::Insert(i) => self.page = Page::Loading(i),
             Operation::New => {
                 let file = self
                     .sd
@@ -392,6 +395,9 @@ impl Drive {
     pub fn creating(&self) -> bool {
         self.creating.is_some()
     }
+    pub fn filling(&self) -> bool {
+        self.image.borrow().loading_percent().is_some()
+    }
     fn step_create(&mut self) {
         let Some(c) = self.creating.as_mut() else {
             return;
@@ -472,10 +478,43 @@ impl Drive {
                     return;
                 }
             }
-            if let Page::Waiting(op) = pending
-                && let Err(msg) = self.request(op)
-            {
-                self.page = Page::Error(msg);
+            match pending {
+                Page::Waiting(op) => {
+                    if let Err(msg) = self.request(op) {
+                        self.page = Page::Error(msg);
+                    }
+                }
+                Page::Loading(i) => {
+                    // The loading screen is now on the LCD. Recheck the card
+                    // after the display transfer, before using the listing.
+                    self.redraw = true;
+                    if !self.present() {
+                        self.unavailable();
+                    } else if let Err(msg) = self.insert(i) {
+                        self.page = Page::Error(msg);
+                    }
+                }
+                _ if self.filling() => {
+                    let mut result = self.image.borrow_mut().fill_step();
+                    if result.is_err()
+                        && let Some(cid) = self.cid
+                        && self
+                            .sd
+                            .borrow()
+                            .device(|card| sd::recover_cache_read(card, cid))
+                    {
+                        // fill_step only advances after a fully verified batch.
+                        log::warn!("Retrying SD cache read at 20 MHz");
+                        result = self.image.borrow_mut().fill_step();
+                    }
+                    if result.is_err() {
+                        self.unavailable();
+                        self.page = Page::Error("SD read failed / retry Files");
+                    } else if !self.filling() {
+                        self.redraw = true;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -483,7 +522,21 @@ impl Drive {
         let disk = self.image.borrow();
         let mounted = disk.mounted();
         let name = mounted.map(|d| d.name.as_str());
-        let full = self.redraw;
+        if let Some(percent) = disk.loading_percent() {
+            let full = self.redraw || self.shown_percent.is_none();
+            if !full && self.shown_percent.is_some_and(|p| percent < p + 5) {
+                return None;
+            }
+            self.redraw = false;
+            self.shown_percent = Some(percent);
+            if full {
+                View::new(frame, targets, self.theme).loading(name.unwrap_or_default());
+            }
+            View::loading_bar(frame, self.theme, percent);
+            return Some(if full { (0, 240) } else { (144, 184) });
+        }
+        let full = self.redraw || self.shown_percent.is_some();
+        self.shown_percent = None;
         if full {
             self.redraw = false;
             let mut v = View::new(frame, targets, self.theme);
@@ -556,6 +609,9 @@ impl Drive {
                         "Blank FAT12 / 1.44 MB",
                         Some("Create"),
                     ),
+                    Page::Loading(i) => {
+                        v.loading(&self.sd.borrow().entries()[i].name);
+                    }
                     Page::Confirm(Operation::Insert(i)) => v.dialog(
                         "Insert disk",
                         &self.sd.borrow().entries()[i].name,

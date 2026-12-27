@@ -7,8 +7,8 @@ use esp_hal::{
     Blocking,
     delay::Delay,
     gpio::{Flex, InputConfig, Level, Output, OutputConfig, Pull},
-    peripherals::{GPIO3, GPIO4, GPIO35, GPIO36, GPIO37, SPI2},
-    spi::master::{Config, Spi},
+    peripherals::{DMA_CH1, GPIO3, GPIO4, GPIO35, GPIO36, GPIO37, SPI2},
+    spi::master::{Config, Spi, SpiDma},
     time::Rate,
 };
 use mipidsi::{
@@ -18,10 +18,34 @@ use mipidsi::{
 };
 use static_cell::StaticCell;
 
-const LCD: Rate = Rate::from_mhz(40);
-const INIT: Rate = Rate::from_khz(400);
-const SD: Rate = Rate::from_mhz(16);
-type Bus = Spi<'static, Blocking>;
+// LCD and high-speed SD share a clock rate but require different pin and DMA settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Lcd,
+    Init,
+    Sd,
+    HighSpeed,
+}
+
+impl Target {
+    fn config(self) -> Config {
+        let rate = match self {
+            Self::Init => Rate::from_khz(400),
+            Self::Sd => Rate::from_mhz(20),
+            Self::HighSpeed | Self::Lcd => Rate::from_mhz(40),
+        };
+        // Each SD sector payload is transferred separately, even in a multi-block read.
+        let threshold = match self {
+            Self::Sd | Self::HighSpeed => embedded_sdmmc::Block::LEN,
+            Self::Lcd | Self::Init => usize::MAX,
+        };
+        Config::default()
+            .with_frequency(rate)
+            .with_min_async_transfer_size(threshold)
+    }
+}
+
+type Bus = SpiDma<'static, Blocking>;
 type Device = RefCellDevice<'static, Bus, Output<'static>, Delay>;
 type Pin = RefCell<Flex<'static>>;
 pub type Lcd =
@@ -29,6 +53,7 @@ pub type Lcd =
 pub type Card = embedded_sdmmc::SdCard<Client, Delay>;
 
 pub struct Pins {
+    pub dma: DMA_CH1<'static>,
     pub spi: SPI2<'static>,
     pub cs: GPIO3<'static>,
     pub sd_cs: GPIO4<'static>,
@@ -40,38 +65,37 @@ pub struct Pins {
 struct Shared {
     bus: RefCell<Bus>,
     dc: Pin,
-    rate: Cell<Rate>,
+    target: Cell<Target>,
 }
 pub struct Client {
     shared: &'static Shared,
     device: Device,
-    rate: Rate,
+    target: Target,
 }
 impl Client {
     fn select(&self) {
         let s = self.shared;
-        if s.rate.get() == self.rate {
+        if s.target.get() == self.target {
             return;
         }
         let mut spi = s.bus.borrow_mut();
-        if self.rate == LCD {
+        if self.target == Target::Lcd {
             // Give SD eight trailing clocks with both CS high before driving MISO.
             SpiBus::write(&mut *spi, &[0xff]).unwrap();
             SpiBus::flush(&mut *spi).unwrap();
         }
-        spi.apply_config(&Config::default().with_frequency(self.rate))
-            .unwrap();
-        s.rate.set(self.rate);
+        spi.apply_config(&self.target.config()).unwrap();
+        s.target.set(self.target);
     }
     pub(super) fn clocks(&mut self) {
-        self.rate = INIT;
+        self.target = Target::Init;
         self.select();
         let mut spi = self.shared.bus.borrow_mut();
         SpiBus::write(&mut *spi, &[0xff; 10]).unwrap();
         SpiBus::flush(&mut *spi).unwrap();
     }
-    pub(super) fn speed_up(&mut self) {
-        self.rate = SD;
+    pub(super) fn set_sd_speed(&mut self, high: bool) {
+        self.target = if high { Target::HighSpeed } else { Target::Sd };
     }
 }
 impl ErrorType for Client {
@@ -80,7 +104,7 @@ impl ErrorType for Client {
 impl SpiDevice for Client {
     fn transaction(&mut self, ops: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
         self.select();
-        if self.rate != LCD {
+        if self.target != Target::Lcd {
             return self.device.transaction(ops);
         }
         let mut pin = self.shared.dc.borrow_mut();
@@ -113,24 +137,29 @@ pub fn init(p: Pins) -> (Lcd, Card) {
     let mut dc = Flex::new(p.dc);
     dc.set_output_enable(false);
     dc.set_high();
-    let spi = Spi::new(p.spi, Config::default().with_frequency(INIT))
+    let spi = Spi::new(p.spi, Target::Init.config())
         .unwrap()
         .with_sck(p.sck)
         .with_mosi(p.mosi)
-        .with_miso(dc.peripheral_input());
+        .with_miso(dc.peripheral_input())
+        .with_dma(p.dma);
     dc.apply_input_config(&InputConfig::default().with_pull(Pull::Up));
     let shared: &'static Shared = SHARED.init(Shared {
         bus: RefCell::new(spi),
         dc: RefCell::new(dc),
-        rate: Cell::new(INIT),
+        target: Cell::new(Target::Init),
     });
-    let client = |pin, rate| Client {
+    let client = |pin, target| Client {
         shared,
         device: RefCellDevice::new(&shared.bus, pin, Delay::new()).unwrap(),
-        rate,
+        target,
     };
-    let card = Card::new(client(sd, INIT), Delay::new());
-    let interface = SpiInterface::new(client(cs, LCD), Dc(&shared.dc), BUFFER.init([0; 1024]));
+    let card = Card::new(client(sd, Target::Init), Delay::new());
+    let interface = SpiInterface::new(
+        client(cs, Target::Lcd),
+        Dc(&shared.dc),
+        BUFFER.init([0; 1024]),
+    );
     let lcd = mipidsi::Builder::new(ILI9342CRgb565, interface)
         .color_order(ColorOrder::Bgr)
         .invert_colors(ColorInversion::Inverted)

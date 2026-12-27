@@ -865,6 +865,7 @@ fn blocks6(cb: &[u8; 16]) -> u32 {
 
 /// Opcodes.
 pub(super) mod op {
+    pub const ATA_PASS_THROUGH_12: u8 = 0xA1;
     pub const TEST_UNIT_READY: u8 = 0x00;
     pub const REZERO: u8 = 0x01;
     pub const REQUEST_SENSE: u8 = 0x03;

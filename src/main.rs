@@ -299,11 +299,22 @@ async fn main(spawner: Spawner) -> ! {
     let timg = TimerGroup::new(p.TIMG0);
     esp_rtos::start(timg.timer0, p.FROM_CPU_INTR0);
     logger::init(p.UART1, p.GPIO2);
+    // CoreS3 uses quad PSRAM. Probing octal also reconfigures GPIO35..37
+    // shared by the LCD and SD card.
+    #[cfg(feature = "image-cache")]
+    let ram = esp_hal::psram::Psram::new(
+        p.PSRAM,
+        esp_hal::psram::PsramConfig {
+            mode: esp_hal::psram::PsramMode::QuadSpi,
+            ..Default::default()
+        },
+    );
     let mut bus = cores3::bus(p.I2C0, p.GPIO12, p.GPIO11);
     power::reset(&mut bus).expect("CoreS3 display reset");
     power::sd_power(&mut bus).expect("ALDO4");
     let (lcd, card) = display::init(display::Pins {
         spi: p.SPI2,
+        dma: p.DMA_CH1,
         cs: p.GPIO3,
         dc: p.GPIO35,
         sd_cs: p.GPIO4,
@@ -333,7 +344,27 @@ async fn main(spawner: Spawner) -> ! {
     static IMAGE: StaticCell<RefCell<SdImage>> = StaticCell::new();
     static APP: StaticCell<Drive> = StaticCell::new();
     let sd: &'static SharedSd = SD.init_with(|| RefCell::new(Browser::new(card)));
-    let image: &'static RefCell<SdImage> = IMAGE.init_with(|| RefCell::new(ImageDisk::new(sd)));
+    let disk = ImageDisk::new(sd);
+    #[cfg(feature = "image-cache")]
+    let disk = {
+        use embedded_sdmmc::Block;
+        let (base, bytes) = ram.raw_parts();
+        let count = (bytes / size_of::<Block>()).min(2880);
+        if count == 0 {
+            log::warn!("PSRAM unavailable, reading directly from SD");
+            disk
+        } else {
+            // SAFETY: the sole PSRAM peripheral is owned here for the rest of main.
+            // No allocator uses this mapping. Initialize before forming the slice.
+            let ptr = base.cast::<Block>();
+            let cache = unsafe {
+                ptr.write_bytes(0, count);
+                core::slice::from_raw_parts_mut(ptr, count)
+            };
+            disk.with_cache(cache)
+        }
+    };
+    let image: &'static RefCell<SdImage> = IMAGE.init_with(|| RefCell::new(disk));
     let app = APP.init_with(|| Drive::new(sd, image));
     app.mount_card();
     app.battery = power::battery(&mut panel.bus);
@@ -393,6 +424,12 @@ async fn main(spawner: Spawner) -> ! {
                     app.act(Action::Download);
                     app.act(Action::Confirm);
                 }
+                "perf" => usb::perf::PERF.log(),
+                "perf reset" => usb::perf::PERF.reset(),
+                "cache on" | "cache off" if !usb::HOST.is_busy() => {
+                    let active = image.borrow_mut().bypass_cache(cmd.as_str() == "cache off");
+                    info!("cache={} speed_emulation={}", active, sound::speed_emulation());
+                }
                 "status" => info!(
                     "link={:?} entries={} mounted={} audio={} battery={:?}",
                     usb::HOST.link_state(),
@@ -410,6 +447,10 @@ async fn main(spawner: Spawner) -> ! {
             }
             panel.show(start, end).await;
         }
-        Timer::after_millis(if app.creating() { 2 } else { 10 }).await;
+        if app.filling() && !usb::HOST.is_busy() {
+            embassy_futures::yield_now().await;
+        } else {
+            Timer::after_millis(if app.creating() { 2 } else { 10 }).await;
+        }
     }
 }

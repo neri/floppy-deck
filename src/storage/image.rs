@@ -1,8 +1,9 @@
 //! Present an image file on the SD card as a USB "floppy disk".
 //!
-//! On insert, the image's physical layout (a list of [`fat::Extent`]) is computed, and reads/writes go directly
+//! On insert, the image's physical layout (a list of [`fat::Extent`]) is computed, and writes go directly
 //! to SD physical blocks (write-through). The file size never changes, so the FAT is not rewritten.
 
+use embedded_sdmmc::Block;
 use heapless::{String, Vec};
 
 use super::browser::{Entry, EntryKind, NAME_LEN};
@@ -13,6 +14,7 @@ use super::{Disk, DiskError};
 /// Raw SD block reads/writes.
 pub trait RawBlocks {
     fn read_block(&self, lba: u32, buf: &mut [u8; BLOCK]) -> Result<(), DiskError>;
+    fn read_run(&self, lba: u32, blocks: &mut [Block]) -> Result<(), DiskError>;
     fn write_block(&self, lba: u32, buf: &[u8; BLOCK]) -> Result<(), DiskError>;
 }
 
@@ -57,6 +59,13 @@ impl MountedImage {
 pub struct ImageDisk<R: RawBlocks + 'static> {
     sd: &'static R,
     mounted: Option<MountedImage>,
+    cache: &'static mut [Block],
+    // Only this prefix belongs to the current medium. The rest may contain
+    // bytes from a previous disk until the background fill reaches it.
+    cached_blocks: usize,
+    cache_target: usize,
+    #[cfg(feature = "dev-cdc")]
+    bypass: bool,
     /// Incremented on every insert/eject. The USB side uses this to detect media changes.
     generation: u32,
     /// Write-protect switch (a drive-side setting; kept across reinsertion).
@@ -70,10 +79,27 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
         Self {
             sd,
             mounted: None,
+            cache: &mut [],
+            cached_blocks: 0,
+            cache_target: 0,
+            #[cfg(feature = "dev-cdc")]
+            bypass: false,
             generation: 0,
             wp_switch: false,
             io_error: false,
         }
+    }
+
+    pub fn with_cache(mut self, cache: &'static mut [Block]) -> Self {
+        self.cache = cache;
+        self.clear_cache();
+        self
+    }
+
+    #[cfg(feature = "dev-cdc")]
+    pub fn bypass_cache(&mut self, bypass: bool) -> bool {
+        self.bypass = bypass;
+        self.cached_blocks != 0 && !bypass
     }
 
     /// Return true if an SD error occurred, and clear the record.
@@ -144,6 +170,12 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
         let layout = fat::read_layout(&reader).map_err(MountError::Fat)?;
         let extents = fat::file_extents(&reader, &layout, cluster, entry.size).map_err(MountError::Fat)?;
 
+        if entry.size != format.geometry.total_bytes() {
+            return Err(MountError::NotMountable);
+        }
+        let count = entry.size as usize / BLOCK;
+        self.cached_blocks = 0;
+        self.cache_target = if count <= self.cache.len() { count } else { 0 };
         self.mounted = Some(MountedImage {
             name: entry.name.clone(),
             id,
@@ -155,8 +187,45 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
         Ok(())
     }
 
+    fn clear_cache(&mut self) {
+        self.cached_blocks = 0;
+        self.cache_target = 0;
+    }
+
+    pub fn loading_percent(&self) -> Option<u32> {
+        (self.cached_blocks < self.cache_target)
+            .then(|| (self.cached_blocks * 100 / self.cache_target) as u32)
+    }
+
+    /// Run at most one SD multi-block transaction before yielding to USB.
+    pub fn fill_step(&mut self) -> Result<(), DiskError> {
+        if self.cached_blocks >= self.cache_target {
+            return Ok(());
+        }
+        let m = self.mounted.as_ref().ok_or(DiskError::NoMedium)?;
+        let mut offset = self.cached_blocks;
+        for extent in &m.extents {
+            if offset >= extent.blocks as usize {
+                offset -= extent.blocks as usize;
+                continue;
+            }
+            let n = (extent.blocks as usize - offset)
+                .min(32)
+                .min(self.cache_target - self.cached_blocks);
+            let end = self.cached_blocks + n;
+            self.sd.read_run(
+                extent.first_block + offset as u32,
+                &mut self.cache[self.cached_blocks..end],
+            )?;
+            self.cached_blocks = end;
+            return Ok(());
+        }
+        Err(DiskError::Read)
+    }
+
     /// Eject.
     pub fn eject(&mut self) {
+        self.clear_cache();
         if self.mounted.take().is_some() {
             self.generation = self.generation.wrapping_add(1);
         }
@@ -166,6 +235,9 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
     fn physical(&self, lba: u32, k: u32) -> Result<(u32, &MountedImage), DiskError> {
         let m = self.mounted.as_ref().ok_or(DiskError::NoMedium)?;
         let per_sector = u32::from(m.geometry.bytes_per_sector) / BLOCK as u32;
+        if lba >= m.geometry.total_sectors() {
+            return Err(DiskError::Read);
+        }
         let block = fat::map_block(&m.extents, lba * per_sector + k).ok_or(DiskError::Read)?;
         Ok((block, m))
     }
@@ -185,7 +257,21 @@ impl<R: RawBlocks + 'static> Disk for ImageDisk<R> {
     }
 
     fn read(&mut self, lba: u32, buf: &mut [u8]) -> Result<(), DiskError> {
-        let (_, m) = self.physical(lba, 0)?;
+        let m = self.mounted.as_ref().ok_or(DiskError::NoMedium)?;
+        if lba >= m.geometry.total_sectors() || buf.len() != usize::from(m.geometry.bytes_per_sector) {
+            return Err(DiskError::Read);
+        }
+        let blocks = buf.len() / BLOCK;
+        let first = lba as usize * blocks;
+        let cached = first + blocks <= self.cached_blocks;
+        #[cfg(feature = "dev-cdc")]
+        let cached = cached && !self.bypass;
+        if cached {
+            for (dst, src) in buf.chunks_exact_mut(BLOCK).zip(&self.cache[first..]) {
+                dst.copy_from_slice(&src.contents);
+            }
+            return Ok(());
+        }
         let blocks = u32::from(m.geometry.bytes_per_sector) / BLOCK as u32;
         for k in 0..blocks {
             let (phys, _) = self.physical(lba, k)?;
@@ -213,7 +299,12 @@ impl<R: RawBlocks + 'static> Disk for ImageDisk<R> {
                 .map_err(|_| DiskError::Write)?;
             if let Err(e) = self.sd.write_block(phys, chunk) {
                 self.io_error = true;
+                self.clear_cache();
                 return Err(e);
+            }
+            let index = (lba * blocks + k) as usize;
+            if index < self.cached_blocks {
+                self.cache[index].contents.copy_from_slice(chunk);
             }
         }
         Ok(())

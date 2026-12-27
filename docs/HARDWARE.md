@@ -24,6 +24,8 @@ cargo build --release --locked
 cargo clippy --release --locked --all-features -- -D warnings
 ```
 
+通常版は PSRAM 全キャッシュと SD へのライトスルーが有効。キャッシュなしで比較する場合は
+`cargo build --release --locked --no-default-features` を使う。
 通常版は USB をストレージに使うためシリアルポートが消える。
 ドライブ画面右上のメニューから Download → Reboot を選ぶ。
 液晶が DOWNLOAD MODE に切り替わったら、USB を接続したまま PC で書き込む。
