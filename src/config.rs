@@ -32,6 +32,8 @@ pub struct Config {
     pub auto_mount: bool,
     /// Write-protect switch.
     pub write_protect: bool,
+    /// Keep image writes in PSRAM until explicitly disabled.
+    pub ram_mode: bool,
     /// Access sound volume (0 = mute .. 3).
     pub volume: u8,
     /// Realistic speed mode (slow down to the speed of a real floppy drive).
@@ -42,6 +44,14 @@ pub struct Config {
     pub usb_pid: u16,
     pub usb_manufacturer: String<32>,
     pub usb_product: String<32>,
+}
+
+/// Drive policy, independent of a particular file's read-only attribute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveMode {
+    Ram,
+    ReadOnly,
+    ReadWrite,
 }
 
 /// The default USB VID/PID etc. are decided by the caller (build-time settings).
@@ -60,6 +70,7 @@ impl Config {
             last_image: String::new(),
             auto_mount: true,
             write_protect: false,
+            ram_mode: false,
             volume: 2,
             speed_emulation: false,
             usb_mode: s(d.usb_mode),
@@ -67,6 +78,16 @@ impl Config {
             usb_pid: d.usb_pid,
             usb_manufacturer: s(d.usb_manufacturer),
             usb_product: s(d.usb_product),
+        }
+    }
+
+    pub fn drive_mode(&self) -> DriveMode {
+        if self.ram_mode {
+            DriveMode::Ram
+        } else if self.write_protect {
+            DriveMode::ReadOnly
+        } else {
+            DriveMode::ReadWrite
         }
     }
 
@@ -94,6 +115,7 @@ impl Config {
                 "last_image" => set_str(&mut self.last_image, value),
                 "auto_mount" => set_bool(&mut self.auto_mount, value),
                 "write_protect" => set_bool(&mut self.write_protect, value),
+                "ram_mode" => set_bool(&mut self.ram_mode, value),
                 "volume" => value.parse::<u8>().map(|v| self.volume = v.min(3)).is_ok(),
                 "speed_emulation" => set_bool(&mut self.speed_emulation, value),
                 "usb_mode" => set_str(&mut self.usb_mode, value),
@@ -126,6 +148,7 @@ impl Config {
              auto_mount={}\n\
              # Write protect switch (1/0)\n\
              write_protect={}\n\
+             ram_mode={}\n\
              # Drive sound volume: 0 (mute) to 3\n\
              volume={}\n\
              # Emulate the speed of a real floppy drive (1/0)\n\
@@ -142,6 +165,7 @@ impl Config {
             self.last_image,
             self.auto_mount as u8,
             self.write_protect as u8,
+            self.ram_mode as u8,
             self.volume,
             self.speed_emulation as u8,
             self.usb_mode,

@@ -1,4 +1,5 @@
 //! CoreS3 screen layout. Each draw also builds the touch targets for that view.
+use crate::{config::DriveMode, storage::image::RamMode};
 use embedded_graphics::{
     framebuffer::Framebuffer,
     pixelcolor::{
@@ -9,6 +10,8 @@ use embedded_graphics::{
     primitives::{PrimitiveStyle, Rectangle, RoundedRectangle},
 };
 use heapless::Vec;
+
+const PURPLE: Color = rgb(0x6936c4);
 
 mod raster;
 use raster::{BODY, Font, Icon, LARGE, SMALL};
@@ -26,8 +29,12 @@ pub enum Action {
     Home,
     Files,
     Menu,
+    Defaults,
+    SetDefault(DriveMode),
     Info,
     Protect,
+    EnterRam,
+    LeaveRam,
     Eject,
     Confirm,
     Cancel,
@@ -114,6 +121,7 @@ pub struct View<'a> {
     frame: &'a mut Frame,
     targets: &'a mut Targets,
     c: Colors,
+    ram: RamMode,
 }
 fn rect(x: i32, y: i32, w: u32, h: u32) -> Rectangle {
     Rectangle::new(Point::new(x, y), Size::new(w, h))
@@ -123,7 +131,16 @@ impl<'a> View<'a> {
         targets.0.clear();
         let c = theme.colors();
         frame.clear(c.bg).unwrap();
-        Self { frame, targets, c }
+        Self {
+            frame,
+            targets,
+            c,
+            ram: RamMode::Off,
+        }
+    }
+    pub fn with_ram(mut self, ram: RamMode) -> Self {
+        self.ram = ram;
+        self
     }
     fn fill(&mut self, r: Rectangle, color: Color) {
         self.frame.fill_solid(&r, color).unwrap();
@@ -139,12 +156,16 @@ impl<'a> View<'a> {
     }
     fn button(&mut self, r: Rectangle, s: &str, icon: Icon, a: Option<Action>, primary: bool) {
         let c = self.c;
-        let bg = if primary && a.is_some() {
+        let bg = if a == Some(Action::LeaveRam) {
+            PURPLE
+        } else if primary && a.is_some() {
             c.accent
         } else {
             c.button
         };
-        let fg = if primary && a.is_some() {
+        let fg = if a == Some(Action::LeaveRam) {
+            Color::WHITE
+        } else if primary && a.is_some() {
             rgb(0x091727)
         } else if a.is_none() {
             c.dim
@@ -166,27 +187,81 @@ impl<'a> View<'a> {
             self.target(r, action);
         }
     }
-    fn header(&mut self, title: &str, back: Action) {
-        icon!("chevron-left").draw(self.frame, Point::new(24, 23), self.c.title, self.c.bg);
+    fn header_colors(&mut self) -> Colors {
+        if self.ram == RamMode::Off {
+            return self.c;
+        }
+        self.fill(rect(0, 0, 320, 48), PURPLE);
+        Colors {
+            bg: PURPLE,
+            ink: Color::WHITE,
+            title: Color::WHITE,
+            dim: Color::WHITE,
+            track: PURPLE,
+            ..self.c
+        }
+    }
+    fn header(&mut self, title: &str, back: Action) -> Colors {
+        let c = self.header_colors();
+        icon!("chevron-left").draw(self.frame, Point::new(24, 23), c.title, c.bg);
         self.target(rect(0, 0, 50, 47), back);
-        self.label(52, 23, title, LARGE, self.c.ink);
-        self.fill(rect(0, 47, 320, 1), self.c.track);
+        LARGE.draw(self.frame, Point::new(52, 23), title, c.ink, c.bg);
+        self.fill(rect(0, 47, 320, 1), c.track);
+        c
+    }
+    fn usb_status(&mut self, connected: bool) {
+        let (symbol, fg, bg) = if connected {
+            (icon!("check"), rgb(0x006044), rgb(0xd4f8e8))
+        } else {
+            (icon!("x"), rgb(0x404e60), rgb(0xe5eaf0))
+        };
+        RoundedRectangle::with_equal_corners(rect(131, 8, 56, 31), Size::new(8, 8))
+            .into_styled(PrimitiveStyle::with_fill(bg))
+            .draw(self.frame)
+            .unwrap();
+        icon!("usb").draw(self.frame, Point::new(147, 23), fg, bg);
+        symbol.draw(self.frame, Point::new(170, 23), fg, bg);
     }
     pub fn drive(
         &mut self,
         disk: Option<&crate::storage::image::MountedImage>,
         protected: bool,
-        link: &str,
+        usb_connected: bool,
         battery: &str,
     ) {
         use Action::*;
-        let c = self.c;
-        self.label(14, 23, "Floppy Deck", SMALL, c.title);
-        self.label(151 - SMALL.width(link) / 2, 23, link, SMALL, c.ok);
-        self.label(235 - SMALL.width(battery) / 2, 23, battery, SMALL, c.dim);
-        icon!("menu-2").draw(self.frame, Point::new(294, 23), c.ink, c.bg);
+        let ram = self.ram != RamMode::Off;
+        let h = self.header_colors();
+        if ram {
+            icon!("alert-triangle").draw(self.frame, Point::new(17, 23), h.ink, h.bg);
+        }
+        SMALL.draw(
+            self.frame,
+            Point::new(if ram { 33 } else { 14 }, 23),
+            if ram { "RAM ONLY" } else { "Floppy Deck" },
+            h.title,
+            h.bg,
+        );
+        self.usb_status(usb_connected);
+        SMALL.draw(
+            self.frame,
+            Point::new(233 - SMALL.width(battery) / 2, 23),
+            battery,
+            h.dim,
+            h.bg,
+        );
+        icon!("menu-2").draw(self.frame, Point::new(294, 23), h.ink, h.bg);
         self.target(rect(268, 0, 52, 48), Menu);
-        self.fill(rect(0, 47, 320, 1), c.track);
+        self.fill(rect(0, 47, 320, 1), h.track);
+        let mut c = self.c;
+        if ram {
+            c.accent = rgb(0x965afa);
+            c.title = if c.bg == Color::WHITE {
+                PURPLE
+            } else {
+                rgb(0xc5a5ff)
+            };
+        }
         // 3.5-inch shell, shutter, paper label and write-protect tab.
         self.fill(rect(14, 60, 51, 5), c.accent);
         self.fill(rect(14, 65, 56, 51), c.accent);
@@ -198,17 +273,29 @@ impl<'a> View<'a> {
         }
         self.fill(rect(24, 111, 36, 5), c.title);
         self.fill(rect(17, 108, 4, 5), if protected { c.warn } else { c.bg });
-        self.label(
-            85,
-            76,
-            &LARGE.fit(disk.map_or("No disk", |d| d.name.as_str()), 190),
-            LARGE,
-            c.ink,
+        let dirty = self.ram == RamMode::Dirty;
+        let name = LARGE.fit(
+            disk.map_or("No disk", |d| d.name.as_str()),
+            if dirty { 172 } else { 190 },
         );
+        self.label(85, 76, &name, LARGE, c.ink);
+        if dirty {
+            self.label(89 + LARGE.width(&name), 76, "*", LARGE, c.title);
+        }
         self.label(
             85,
             103,
-            if disk.is_some_and(|d| d.is_boot_sector()) {
+            if ram && disk.is_none() {
+                "RAM mode stays on"
+            } else if ram && protected {
+                if disk.is_some_and(|d| d.is_boot_sector()) {
+                    "BOOT  512 B  Read only"
+                } else {
+                    "Read only"
+                }
+            } else if ram {
+                "Changes are temporary"
+            } else if disk.is_some_and(|d| d.is_boot_sector()) {
                 "BOOT  512 B  1.44M"
             } else if disk.is_some() {
                 "1.44M  2HD  80/2/18"
@@ -216,7 +303,7 @@ impl<'a> View<'a> {
                 "Select an image"
             },
             SMALL,
-            c.dim,
+            if ram { c.title } else { c.dim },
         );
         let detail = if disk.is_some() {
             icon!("info-circle")
@@ -237,13 +324,25 @@ impl<'a> View<'a> {
         );
         self.button(
             rect(111, 185, 98, 49),
-            if protected { "RO" } else { "R/W" },
-            if protected {
+            if ram {
+                "RAM"
+            } else if protected {
+                "RO"
+            } else {
+                "R/W"
+            },
+            if ram {
+                icon!("alert-triangle")
+            } else if protected {
                 icon!("lock")
             } else {
                 icon!("lock-open")
             },
-            disk.filter(|d| !d.is_boot_sector()).map(|_| Protect),
+            if ram {
+                Some(LeaveRam)
+            } else {
+                disk.filter(|d| !d.is_boot_sector()).map(|_| Protect)
+            },
             false,
         );
         self.button(
@@ -265,8 +364,8 @@ impl<'a> View<'a> {
     ) {
         use Action::*;
         let c = self.c;
-        self.header(&LARGE.fit(path, 210), Up);
-        icon!("x").draw(self.frame, Point::new(294, 23), c.dim, c.bg);
+        let h = self.header(&LARGE.fit(path, 210), Up);
+        icon!("x").draw(self.frame, Point::new(294, 23), h.dim, h.bg);
         self.target(rect(270, 0, 50, 47), Home);
         for (i, entry) in entries.iter().enumerate().skip(offset).take(3) {
             let y = 48 + 45 * (i - offset) as i32;
@@ -377,9 +476,35 @@ impl<'a> View<'a> {
                     _ => icon!("device-floppy"),
                 },
                 Some(action),
-                action == Action::Theme,
+                action == Action::Defaults,
             );
         }
+    }
+    pub fn defaults(&mut self, current: DriveMode) {
+        use DriveMode::*;
+        self.header("Default mode", Action::Menu);
+        let c = self.c;
+        let rows = [
+            (Ram, "RAM", "Temporary changes"),
+            (ReadOnly, "RO", "Read only"),
+            (ReadWrite, "R/W", "Save changes to SD"),
+        ];
+        for (i, (mode, label, detail)) in rows.into_iter().enumerate() {
+            let y = 48 + i as i32 * 52;
+            let row = rect(0, y, 320, 51);
+            let selected = mode == current;
+            let bg = if selected { c.button } else { c.bg };
+            let fg = if selected { c.title } else { c.ink };
+            if selected {
+                self.fill(row, bg);
+                icon!("check").draw(self.frame, Point::new(24, y + 25), fg, bg);
+            }
+            LARGE.draw(self.frame, Point::new(49, y + 25), label, fg, bg);
+            BODY.draw(self.frame, Point::new(119, y + 25), detail, c.ink, bg);
+            self.fill(rect(0, y + 51, 320, 1), c.track);
+            self.target(row, Action::SetDefault(mode));
+        }
+        self.centered(221, "Applies now and after restart", SMALL, c.dim);
     }
     pub fn wait_for_usb(&mut self, title: &str) {
         self.header(title, Action::Cancel);

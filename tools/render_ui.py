@@ -40,7 +40,7 @@ with ZipFile(argv[1]) as archive:
 
 icons = """folder player-eject lock lock-open menu-2 chevron-left chevron-right
 x plus info-circle check arrow-back-up alert-triangle device-floppy device-sd-card
-sun moon gauge volume volume-off download""".split()
+sun moon usb gauge volume volume-off download""".split()
 with open_tar(argv[2]) as archive:
     (output / "Tabler-LICENSE.txt").write_bytes(archive.extractfile("package/LICENSE").read())
     for name in icons + ["download-large"]:

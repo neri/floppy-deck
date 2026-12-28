@@ -1,6 +1,6 @@
 //! Present an image file on the SD card as a USB "floppy disk".
 //!
-//! On insert, the image's physical layout (a list of [`fat::Extent`]) is computed, and writes go directly
+//! On insert, the image's physical layout (a list of [`fat::Extent`]) is computed, and normal writes go directly
 //! to SD physical blocks (write-through). The file size never changes, so the FAT is not rewritten.
 
 use embedded_sdmmc::Block;
@@ -70,6 +70,14 @@ impl MountedImage {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum RamMode {
+    #[default]
+    Off,
+    Clean,
+    Dirty,
+}
+
 pub struct ImageDisk<R: RawBlocks + 'static> {
     sd: &'static R,
     mounted: Option<MountedImage>,
@@ -78,6 +86,7 @@ pub struct ImageDisk<R: RawBlocks + 'static> {
     // bytes from a previous disk until the background fill reaches it.
     cached_blocks: usize,
     cache_target: usize,
+    ram: RamMode,
     #[cfg(feature = "dev-cdc")]
     bypass: bool,
     /// Incremented on every insert/eject. The USB side uses this to detect media changes.
@@ -96,6 +105,7 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
             cache: &mut [],
             cached_blocks: 0,
             cache_target: 0,
+            ram: RamMode::Off,
             #[cfg(feature = "dev-cdc")]
             bypass: false,
             generation: 0,
@@ -112,6 +122,9 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
 
     #[cfg(feature = "dev-cdc")]
     pub fn bypass_cache(&mut self, bypass: bool) -> bool {
+        if self.ram != RamMode::Off {
+            return true;
+        }
         self.bypass = bypass;
         self.cached_blocks != 0 && !bypass
     }
@@ -144,24 +157,50 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
         self.mounted.as_ref()
     }
 
+    pub fn ram_mode(&self) -> RamMode {
+        self.ram
+    }
+
+    fn cache_ready(&self) -> bool {
+        self.cache_target != 0 && self.cached_blocks == self.cache_target
+    }
+
+    pub fn can_enter_ram(&self) -> bool {
+        // Fixed RO media never need a writable cache. The next disk will
+        // stay protected until it has been fully loaded.
+        !self.cache.is_empty()
+            && (self.mounted.as_ref().is_none_or(|m| m.read_only) || self.cache_ready())
+    }
+
+    /// Apply both saved switches as a single media change. The caller
+    /// confirms any discard and waits for in-flight USB transfers first.
+    pub fn apply_switches(&mut self, ram: bool, wp: bool) {
+        let was_ram = self.ram != RamMode::Off;
+        if was_ram == ram && self.wp_switch == wp {
+            return;
+        }
+        if !ram {
+            if self.ram == RamMode::Dirty {
+                self.cached_blocks = 0;
+            }
+            self.ram = RamMode::Off;
+        } else if !was_ram {
+            self.ram = RamMode::Clean;
+        }
+        self.wp_switch = wp;
+        if self.mounted.is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
     /// Whether it is actually write-protected (switch or fixed protection).
     pub fn is_write_protected(&self) -> bool {
-        self.wp_switch || self.mounted.as_ref().is_some_and(|m| m.read_only)
-    }
-
-    pub fn wp_switch(&self) -> bool {
-        self.wp_switch
-    }
-
-    /// Toggle the write-protect switch.
-    pub fn set_wp_switch(&mut self, wp: bool) {
-        if self.wp_switch != wp {
-            self.wp_switch = wp;
-            if self.mounted.is_some() {
-                // If an image is inserted, report a media change so the host re-reads the state
-                self.generation = self.generation.wrapping_add(1);
-            }
-        }
+        let protected = if self.ram == RamMode::Off {
+            self.wp_switch
+        } else {
+            !self.cache_ready()
+        };
+        protected || self.mounted.as_ref().is_some_and(|m| m.read_only)
     }
 
     /// Insert an entry from the listing. Replaces any currently inserted image.
@@ -183,7 +222,7 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
             }
             _ => return Err(MountError::NotMountable),
         };
-        self.cached_blocks = 0;
+        self.clear_cache();
         self.cache_target = if count <= self.cache.len() { count } else { 0 };
         self.mounted = Some(MountedImage {
             name: entry.name.clone(),
@@ -210,6 +249,10 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
     }
 
     fn clear_cache(&mut self) {
+        // Discard only the previous medium's changes, keeping the drive mode.
+        if self.ram == RamMode::Dirty {
+            self.ram = RamMode::Clean;
+        }
         self.cached_blocks = 0;
         self.cache_target = 0;
     }
@@ -243,6 +286,10 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
                 &mut self.cache[self.cached_blocks..end],
             )?;
             self.cached_blocks = end;
+            if self.ram != RamMode::Off && self.cache_ready() && !m.read_only {
+                // The host may have seen write protection during the fill.
+                self.generation = self.generation.wrapping_add(1);
+            }
             return Ok(());
         }
         Err(DiskError::Read)
@@ -301,7 +348,7 @@ impl<R: RawBlocks + 'static> Disk for ImageDisk<R> {
         let first = lba as usize * blocks;
         let cached = first + blocks <= self.cached_blocks;
         #[cfg(feature = "dev-cdc")]
-        let cached = cached && !self.bypass;
+        let cached = cached && (!self.bypass || self.ram != RamMode::Off);
         if cached {
             for (dst, src) in buf.chunks_exact_mut(BLOCK).zip(&self.cache[first..]) {
                 dst.copy_from_slice(&src.contents);
@@ -325,6 +372,24 @@ impl<R: RawBlocks + 'static> Disk for ImageDisk<R> {
     fn write(&mut self, lba: u32, buf: &[u8]) -> Result<(), DiskError> {
         if self.is_write_protected() {
             return Err(DiskError::Write);
+        }
+        if self.ram != RamMode::Off {
+            let geometry = self.geometry().ok_or(DiskError::NoMedium)?;
+            if lba >= geometry.total_sectors()
+                || buf.len() != usize::from(geometry.bytes_per_sector)
+            {
+                return Err(DiskError::Write);
+            }
+            let blocks = buf.len() / BLOCK;
+            let first = lba as usize * blocks;
+            let dst = self.cache[..self.cached_blocks]
+                .get_mut(first..first + blocks)
+                .ok_or(DiskError::Write)?;
+            for (block, src) in dst.iter_mut().zip(buf.chunks_exact(BLOCK)) {
+                block.contents.copy_from_slice(src);
+            }
+            self.ram = RamMode::Dirty;
+            return Ok(());
         }
         let (_, m) = self.physical(lba, 0)?;
         let blocks = u32::from(m.geometry.bytes_per_sector) / BLOCK as u32;

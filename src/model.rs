@@ -7,12 +7,12 @@ use floppy_deck::{
         cores3::{display::Card, sd},
         system,
     },
-    config::{self, Config, Defaults, ImagePath},
+    config::{self, Config, Defaults, DriveMode, ImagePath},
     sound::{self, Event},
     storage::{
         Disk, bootsector,
         browser::{Browser, EntryKind, MAX_ENTRIES},
-        image::{ImageDisk, MountError},
+        image::{ImageDisk, MountError, RamMode},
         ramdisk,
     },
     ui::{Action, Frame, Targets, Theme, View, meter},
@@ -28,6 +28,9 @@ enum Operation {
     Insert(usize),
     New,
     Protect,
+    EnterRam,
+    LeaveRam,
+    SetDefault { mode: DriveMode, discard: bool },
     Download,
     Eject,
     Reader,
@@ -38,6 +41,7 @@ enum Page {
     Drive,
     Files,
     Menu,
+    Defaults,
     Info,
     Confirm(Operation),
     Waiting(Operation),
@@ -64,7 +68,9 @@ pub struct Drive {
     shown_percent: Option<u32>,
     chunk: [u8; 4096],
     info: String<38>,
-    link: LinkState,
+    pub usb_connected: bool,
+    last_frame: Option<u16>,
+    last_sof: Option<Instant>,
     last_poll: Instant,
     last_access: Instant,
     last_meter: Instant,
@@ -72,6 +78,7 @@ pub struct Drive {
     mode: &'static str,
     pub redraw: bool,
     meter_dirty: bool,
+    shown_ram: RamMode,
     pub battery: Option<u8>,
     pub audio: bool,
 }
@@ -102,7 +109,9 @@ impl Drive {
             shown_percent: None,
             chunk: [0; 4096],
             info: String::new(),
-            link: LinkState::Detached,
+            usb_connected: false,
+            last_frame: None,
+            last_sof: None,
             last_poll: now,
             last_access: now,
             last_meter: now,
@@ -110,6 +119,7 @@ impl Drive {
             mode: "IDLE",
             redraw: true,
             meter_dirty: false,
+            shown_ram: RamMode::Off,
             battery: None,
             audio: false,
         }
@@ -148,7 +158,7 @@ impl Drive {
         // directory borrow before ImageDisk walks the FAT chain.
         drop(sd);
         let mut disk = self.image.borrow_mut();
-        disk.set_wp_switch(self.config.write_protect);
+        disk.apply_switches(self.config.ram_mode, self.config.write_protect);
         sound::set_volume(self.config.volume);
         sound::set_speed_emulation(self.config.speed_emulation);
         if self.config.auto_mount && !self.config.last_image.is_empty() {
@@ -221,6 +231,31 @@ impl Drive {
         self.page = Page::Drive;
         self.save()
     }
+    fn change_mode(&mut self, mode: DriveMode) -> Result<(), &'static str> {
+        if self.cid.is_none() {
+            return Err("Check SD, retry Files");
+        }
+        if mode == DriveMode::Ram && !self.image.borrow().can_enter_ram() {
+            return Err("Full image cache required");
+        }
+        let old = (self.config.ram_mode, self.config.write_protect);
+        self.config.ram_mode = mode == DriveMode::Ram;
+        // Remember the previous physical switch when entering RAM via either UI.
+        if !self.config.ram_mode {
+            self.config.write_protect = mode == DriveMode::ReadOnly;
+        }
+        if let Err(err) = self.save() {
+            (self.config.ram_mode, self.config.write_protect) = old;
+            return Err(err);
+        }
+        self.image
+            .borrow_mut()
+            .apply_switches(self.config.ram_mode, self.config.write_protect);
+        self.reset_access();
+        self.page = Page::Drive;
+        Ok(())
+    }
+
     // Floppy media can be changed locally even when the host has requested
     // PREVENT. Keep the same disk for the entire in-flight data phase.
     fn request(&mut self, op: Operation) -> Result<(), &'static str> {
@@ -243,16 +278,32 @@ impl Drive {
                     .map_err(|_| "Cannot create image")?;
                 self.creating = Some(Creation { file, block: 0 });
             }
+            Operation::SetDefault { mode, discard } => {
+                // Check after waiting: the transfer itself may have dirtied RAM.
+                if !discard && self.image.borrow().ram_mode() == RamMode::Dirty {
+                    self.page = Page::Confirm(Operation::SetDefault {
+                        mode,
+                        discard: true,
+                    });
+                } else {
+                    self.change_mode(mode)?;
+                }
+            }
+            Operation::EnterRam => self.change_mode(DriveMode::Ram)?,
+            Operation::LeaveRam => self.change_mode(if self.config.write_protect {
+                DriveMode::ReadOnly
+            } else {
+                DriveMode::ReadWrite
+            })?,
             Operation::Protect => {
-                let mut disk = self.image.borrow_mut();
-                let mounted = disk.mounted().ok_or("No disk")?;
-                if mounted.read_only {
+                if self.image.borrow().mounted().ok_or("No disk")?.read_only {
                     return Err("Read-only file");
                 }
-                self.config.write_protect = !disk.wp_switch();
-                disk.set_wp_switch(self.config.write_protect);
-                self.page = Page::Drive;
-                self.save()?;
+                self.change_mode(if self.config.write_protect {
+                    DriveMode::ReadWrite
+                } else {
+                    DriveMode::ReadOnly
+                })?;
             }
             Operation::Eject => {
                 self.eject();
@@ -277,6 +328,22 @@ impl Drive {
         match a {
             Home => self.page = Page::Drive,
             Menu => self.page = Page::Menu,
+            Defaults => {
+                if self.cid.is_none() {
+                    return Err("Check SD, retry Files");
+                }
+                self.page = Page::Defaults;
+            }
+            SetDefault(mode) => {
+                if self.config.drive_mode() == mode {
+                    self.page = Page::Menu;
+                } else {
+                    return self.request(Operation::SetDefault {
+                        mode,
+                        discard: false,
+                    });
+                }
+            }
             Files => {
                 if self.cid.is_none() {
                     self.page = Page::Drive;
@@ -313,6 +380,8 @@ impl Drive {
                     _ => return Err("Need 1.44 MB or 512 B"),
                 }
             }
+            EnterRam => self.page = Page::Confirm(Operation::EnterRam),
+            LeaveRam => self.page = Page::Confirm(Operation::LeaveRam),
             Protect => return self.request(Operation::Protect),
             Eject => self.page = Page::Confirm(Operation::Eject),
             Info => {
@@ -380,8 +449,12 @@ impl Drive {
                 self.page = match self.page {
                     Page::Confirm(op) | Page::Waiting(op) => match op {
                         Operation::Reader | Operation::Download => Page::Menu,
+                        Operation::SetDefault { .. } => Page::Defaults,
                         Operation::Insert(_) | Operation::New => Page::Files,
-                        Operation::Protect | Operation::Eject => Page::Drive,
+                        Operation::Protect
+                        | Operation::EnterRam
+                        | Operation::LeaveRam
+                        | Operation::Eject => Page::Drive,
                     },
                     _ => Page::Drive,
                 }
@@ -436,12 +509,30 @@ impl Drive {
             self.redraw = true;
         }
     }
-    pub fn tick(&mut self) {
-        let link = usb::HOST.link_state();
-        if self.link != link {
-            self.link = link;
+    // Without VBUS sensing, unplugging can leave USB configured. Require
+    // advancing SOF numbers, independently of floppy I/O or the battery.
+    fn update_usb_indicator(&mut self) {
+        if usb::HOST.link_state() == LinkState::Ready {
+            let frame = usb::frame_number();
+            if self
+                .last_frame
+                .replace(frame)
+                .is_some_and(|old| old != frame)
+            {
+                self.last_sof = Some(Instant::now());
+            }
+        } else {
+            self.last_frame = None;
+            self.last_sof = None;
+        }
+        let connected = self.last_sof.is_some_and(|t| t.elapsed().as_millis() < 250);
+        if self.usb_connected != connected {
+            self.usb_connected = connected;
             self.redraw |= self.page == Page::Drive;
         }
+    }
+    pub fn tick(&mut self) {
+        self.update_usb_indicator();
         if let Some(activity) = usb::ACTIVITY.try_take() {
             self.last_access = Instant::now();
             self.lba = activity.lba;
@@ -478,7 +569,12 @@ impl Drive {
                 }
                 if matches!(
                     pending,
-                    Page::Waiting(Operation::Protect | Operation::Eject)
+                    Page::Waiting(
+                        Operation::Protect
+                            | Operation::EnterRam
+                            | Operation::LeaveRam
+                            | Operation::Eject
+                    )
                 ) {
                     return;
                 }
@@ -540,11 +636,14 @@ impl Drive {
             View::loading_bar(frame, self.theme, percent);
             return Some(if full { (0, 240) } else { (144, 184) });
         }
-        let full = self.redraw || self.shown_percent.is_some();
+        let ram = disk.ram_mode();
+        let temporary = ram != RamMode::Off;
+        let full = self.redraw || self.shown_percent.is_some() || self.shown_ram != ram;
+        self.shown_ram = ram;
         self.shown_percent = None;
         if full {
             self.redraw = false;
-            let mut v = View::new(frame, targets, self.theme);
+            let mut v = View::new(frame, targets, self.theme).with_ram(ram);
             if let Some(c) = &self.creating {
                 v.progress(&self.name, c.block * 100 / 2880);
             } else {
@@ -557,11 +656,7 @@ impl Drive {
                         v.drive(
                             mounted,
                             disk.write_protected(),
-                            match self.link {
-                                LinkState::Ready => "USB PC",
-                                LinkState::Detached => "USB --",
-                                LinkState::Suspended => "USB Zz",
-                            },
+                            self.usb_connected,
                             &battery,
                         );
                         if self.cid.is_none() {
@@ -580,14 +675,21 @@ impl Drive {
                     }
                     Page::Menu => v.menu([
                         (
-                            if self.theme == Theme::Sky {
-                                "Theme: Dark"
-                            } else {
-                                "Theme: Light"
+                            match self.config.drive_mode() {
+                                DriveMode::Ram => "Default: RAM",
+                                DriveMode::ReadOnly => "Default: RO",
+                                DriveMode::ReadWrite => "Default: R/W",
                             },
-                            Action::Theme,
+                            Action::Defaults,
                         ),
-                        ("Download", Action::Download),
+                        (
+                            if self.config.speed_emulation {
+                                "Speed: Real"
+                            } else {
+                                "Speed: Fast"
+                            },
+                            Action::Speed,
+                        ),
                         (
                             if self.audio {
                                 ["Sound: Off", "Sound: 1", "Sound: 2", "Sound: 3"]
@@ -598,16 +700,27 @@ impl Drive {
                             Action::Sound,
                         ),
                         (
-                            if self.config.speed_emulation {
-                                "Speed: Real"
+                            if self.theme == Theme::Sky {
+                                "Theme: Dark"
                             } else {
-                                "Speed: Fast"
+                                "Theme: Light"
                             },
-                            Action::Speed,
+                            Action::Theme,
                         ),
                         ("SD reader", Action::Reader),
-                        ("Drive", Action::Home),
+                        ("Download", Action::Download),
                     ]),
+                    Page::Defaults => v.defaults(self.config.drive_mode()),
+                    Page::Confirm(Operation::SetDefault { mode, .. }) => v.dialog(
+                        "Discard RAM changes?",
+                        name.unwrap_or("No disk"),
+                        if mode == DriveMode::ReadOnly {
+                            "Switch to RO now and after restart"
+                        } else {
+                            "Switch to R/W now and after restart"
+                        },
+                        Some("Discard"),
+                    ),
                     Page::Confirm(Operation::New) => v.dialog(
                         "New image",
                         &self.name,
@@ -617,6 +730,39 @@ impl Drive {
                     Page::Loading(i) => {
                         v.loading(&self.sd.borrow().entries()[i].name);
                     }
+                    Page::Confirm(Operation::EnterRam) => v.dialog(
+                        "Enter RAM mode?",
+                        name.unwrap_or("No disk"),
+                        "RAM only until turned off",
+                        Some("RAM only"),
+                    ),
+                    Page::Confirm(Operation::LeaveRam)
+                        if mounted.is_none() || disk.write_protected() =>
+                    {
+                        v.dialog(
+                            "Exit RAM mode?",
+                            name.unwrap_or("No disk"),
+                            "Restore normal mode for future disks",
+                            Some("Turn off"),
+                        )
+                    }
+                    Page::Confirm(Operation::LeaveRam) => v.dialog(
+                        "Exit RAM mode?",
+                        name.unwrap_or("No disk"),
+                        if self.config.write_protect {
+                            "Discard RAM changes and restore RO"
+                        } else {
+                            "Discard RAM changes and restore R/W"
+                        },
+                        Some("Discard"),
+                    ),
+                    Page::Confirm(Operation::Insert(i)) if temporary && mounted.is_some() => v
+                        .dialog(
+                            "Replace RAM disk?",
+                            &self.sd.borrow().entries()[i].name,
+                            "All RAM changes will be lost",
+                            Some("Discard"),
+                        ),
                     Page::Confirm(Operation::Insert(i)) => {
                         let sd = self.sd.borrow();
                         let entry = &sd.entries()[i];
@@ -647,6 +793,12 @@ impl Drive {
                     Page::Info => {
                         v.dialog("Boot sector", name.unwrap_or("No disk"), &self.info, None)
                     }
+                    Page::Confirm(Operation::Eject) if temporary => v.dialog(
+                        "Eject RAM disk?",
+                        name.unwrap_or("No disk"),
+                        "All RAM changes will be lost",
+                        Some("Discard"),
+                    ),
                     Page::Confirm(Operation::Eject) => v.dialog(
                         "Eject disk",
                         name.unwrap_or("No disk"),
@@ -657,6 +809,9 @@ impl Drive {
                     Page::Waiting(op) => v.wait_for_usb(match op {
                         Operation::Insert(_) => "Insert disk",
                         Operation::New => "New image",
+                        Operation::EnterRam => "Enter RAM mode",
+                        Operation::LeaveRam => "Exit RAM mode",
+                        Operation::SetDefault { .. } => "Default mode",
                         Operation::Protect => "Write protection",
                         Operation::Eject => "Eject disk",
                         Operation::Reader => "SD reader",
@@ -667,13 +822,21 @@ impl Drive {
                     }
                     Page::Confirm(Operation::Download) => v.dialog(
                         "Download",
-                        "Reboot for flashing?",
+                        if temporary {
+                            "Discard RAM changes?"
+                        } else {
+                            "Reboot for flashing?"
+                        },
                         "USB floppy will disconnect",
                         Some("Reboot"),
                     ),
                     Page::Confirm(Operation::Reader) => v.dialog(
                         "SD reader",
-                        "Share entire SD card?",
+                        if temporary {
+                            "Discard RAM changes?"
+                        } else {
+                            "Share entire SD card?"
+                        },
                         "PC can read and write all blocks",
                         Some("Restart"),
                     ),

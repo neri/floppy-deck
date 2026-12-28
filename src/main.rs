@@ -168,6 +168,7 @@ struct Panel {
     targets: Targets,
     down: bool,
     released: u8,
+    protect_start: Option<Instant>,
 }
 impl Panel {
     fn enter_download_mode(&mut self) -> ! {
@@ -184,13 +185,34 @@ impl Panel {
                     self.down = true;
                     let hit = self.targets.hit(x, y);
                     info!("Touch {x},{y}: {hit:?}");
-                    return hit;
+                    if hit == Some(Action::Protect) {
+                        self.protect_start = Some(Instant::now());
+                    } else {
+                        return hit;
+                    }
+                } else if let Some(start) = self.protect_start {
+                    if self.targets.hit(x, y) != Some(Action::Protect) {
+                        self.protect_start = None;
+                    } else if start.elapsed().as_millis() >= 800 {
+                        self.protect_start = None;
+                        return Some(Action::EnterRam);
+                    }
                 }
             }
             Ok(None) if self.down => {
+                // A USB transfer may have delayed polling past the hold threshold.
+                if self.released == 0
+                    && self.protect_start.is_some_and(|t| t.elapsed().as_millis() >= 800)
+                {
+                    self.protect_start = None;
+                    return Some(Action::EnterRam);
+                }
                 self.released += 1;
                 if self.released >= 3 {
                     self.down = false;
+                    if self.protect_start.take().is_some() {
+                        return Some(Action::Protect);
+                    }
                 }
             }
             _ => {}
@@ -328,6 +350,7 @@ async fn main(spawner: Spawner) -> ! {
         targets: Targets::default(),
         down: false,
         released: 0,
+        protect_start: None,
     };
     View::new(panel.frame, &mut panel.targets, Theme::Sky).notice("Floppy Deck   Checking SD...");
     panel.show(0, 240).await;
@@ -431,8 +454,10 @@ async fn main(spawner: Spawner) -> ! {
                     info!("cache={} speed_emulation={}", active, sound::speed_emulation());
                 }
                 "status" => info!(
-                    "link={:?} entries={} mounted={} audio={} battery={:?}",
+                    "link={:?} sof={} connected={} entries={} mounted={} audio={} battery={:?}",
                     usb::HOST.link_state(),
+                    usb::frame_number(),
+                    app.usb_connected,
                     sd.borrow().entries().len(),
                     image.borrow().mounted().is_some(),
                     app.audio,

@@ -30,6 +30,11 @@ use cbi::{AdscChannel, Cbi, CbiControl};
 use command::{CommandSet, Processor};
 use crate::storage::Disk;
 
+/// Last Start Of Frame received from the host, even on an idle disk.
+pub fn frame_number() -> u16 {
+    USB_FS::regs().dsts().read().soffn().bits()
+}
+
 /// Mass storage mode (plan section 3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsbMode {
