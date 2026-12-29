@@ -15,7 +15,7 @@ use floppy_deck::{
         image::{ImageDisk, MountError, RamMode},
         ramdisk::Blank,
     },
-    ui::{Action, Frame, Targets, Theme, View, meter},
+    ui::{Action, FileScroll, Frame, LIST_TOP, Targets, Theme, View, meter},
     usb::{self, UsbIdentity, command::LinkState},
 };
 use heapless::String;
@@ -64,7 +64,8 @@ pub struct Drive {
     cid: Option<sd::Cid>,
     page: Page,
     theme: Theme,
-    offset: usize,
+    scroll: FileScroll,
+    shown_scroll: Option<i32>,
     name: String<12>,
     creating: Option<Creation>,
     shown_percent: Option<u32>,
@@ -105,7 +106,8 @@ impl Drive {
             cid: None,
             page: Page::Drive,
             theme: Theme::Sky,
-            offset: 0,
+            scroll: FileScroll::default(),
+            shown_scroll: None,
             name: String::new(),
             creating: None,
             shown_percent: None,
@@ -134,7 +136,7 @@ impl Drive {
         let mut sd = self.sd.borrow_mut();
         sd.reset();
         self.redraw = true;
-        self.offset = 0;
+        self.scroll = FileScroll::default();
         self.cid = None;
         if sd.device(|card| sd::initialize(card)).is_none() {
             return;
@@ -316,11 +318,16 @@ impl Drive {
         }
         Ok(())
     }
+    pub fn scrolling(&self) -> bool {
+        self.page == Page::Files && self.scroll.moving()
+    }
     pub fn act(&mut self, a: Action) {
         if self.creating.is_some() {
             return;
         }
-        self.redraw = true;
+        if !matches!(a, Action::Drag(_) | Action::Settle(_)) {
+            self.redraw = true;
+        }
         if let Err(msg) = self.handle(a) {
             self.page = Page::Error(msg);
         }
@@ -365,18 +372,22 @@ impl Drive {
                     self.page = Page::Drive;
                 } else {
                     sd.leave().map_err(|_| "Cannot open folder")?;
-                    self.offset = 0;
+                    self.scroll = FileScroll::default();
                 }
             }
-            Prev => self.offset = self.offset.saturating_sub(3),
-            Next => self.offset += 3,
+            Drag(_) | Settle(_) => {
+                if self.page == Page::Files {
+                    let len = self.sd.borrow().entries().len();
+                    self.scroll.apply(a, len, Instant::now().as_millis());
+                }
+            }
             Select(i) => {
                 let mut sd = self.sd.borrow_mut();
                 let e = &sd.entries()[i];
                 match e.kind {
                     EntryKind::Dir | EntryKind::Parent => {
                         sd.enter(i).map_err(|_| "Cannot open folder")?;
-                        self.offset = 0;
+                        self.scroll = FileScroll::default();
                     }
                     EntryKind::BootSector | EntryKind::Image(_) => {
                         self.page = Page::Confirm(Operation::Insert(i));
@@ -499,10 +510,10 @@ impl Drive {
                     .iter()
                     .position(|e| e.name.eq_ignore_ascii_case(&self.name))
                     .unwrap_or(0);
-                self.offset = i / 3 * 3;
+                self.scroll = FileScroll::reveal(i, sd.entries().len());
                 Page::Files
             } else {
-                self.offset = 0;
+                self.scroll = FileScroll::default();
                 Page::Error("Create failed - check SD")
             };
         } else if c.lba.is_multiple_of(72) {
@@ -639,9 +650,23 @@ impl Drive {
         let ram = disk.ram_mode();
         let temporary = ram != RamMode::Off;
         let full = self.redraw || self.shown_percent.is_some() || self.shown_ram != ram;
+        let mut region = (0, 240);
+        let list = self.page == Page::Files && self.creating.is_none();
+        let mut moved = false;
+        if list {
+            self.scroll.advance(Instant::now().as_millis());
+            let old = self.shown_scroll.replace(self.scroll.pixels);
+            moved = old != self.shown_scroll;
+            if !full {
+                region = (LIST_TOP as u16, 240);
+            }
+            targets.scrolling = self.scroll.moving();
+        } else {
+            self.shown_scroll = None;
+        }
         self.shown_ram = ram;
         self.shown_percent = None;
-        if full {
+        if full || moved {
             self.redraw = false;
             let mut v = View::new(frame, targets, self.theme).with_ram(ram);
             if let Some(c) = &self.creating {
@@ -665,10 +690,14 @@ impl Drive {
                     }
                     Page::Files => {
                         let sd = self.sd.borrow();
+                        #[cfg(feature = "dev-cdc")]
+                        if full {
+                            log::info!("Files entries={}", sd.entries().len());
+                        }
                         v.files(
                             &sd.path_string(),
                             sd.entries(),
-                            self.offset,
+                            &self.scroll,
                             mounted.map(|d| d.id),
                             !sd.truncated() && sd.entries().len() < MAX_ENTRIES,
                         );
@@ -861,6 +890,6 @@ impl Drive {
                 return Some((128, 180));
             }
         }
-        full.then_some((0, 240))
+        (full || moved).then_some(region)
     }
 }

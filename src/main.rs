@@ -29,7 +29,7 @@ use floppy_deck::{
         image::ImageDisk,
         reader::{ReaderDisk, ReaderState},
     },
-    ui::{Action, Frame, Targets, Theme, View},
+    ui::{Action, FileTouch, Frame, Targets, Theme, View},
     usb::{
         self, MassStorage, UsbDriver, UsbIdentity, UsbMode,
         command::{Identity, Processor},
@@ -168,6 +168,7 @@ struct Panel {
     targets: Targets,
     down: bool,
     released: u8,
+    file_touch: Option<FileTouch>,
     protect_start: Option<Instant>,
 }
 impl Panel {
@@ -185,11 +186,17 @@ impl Panel {
                     self.down = true;
                     let hit = self.targets.hit(x, y);
                     info!("Touch {x},{y}: {hit:?}");
+                    self.file_touch = self.targets.file_touch(x, y, Instant::now().as_millis());
+                    if self.file_touch.is_some() {
+                        return self.targets.scrolling.then_some(Action::Drag(0));
+                    }
                     if hit == Some(Action::Protect) {
                         self.protect_start = Some(Instant::now());
                     } else {
                         return hit;
                     }
+                } else if let Some(touch) = &mut self.file_touch {
+                    return touch.update(&self.targets, x, y, Instant::now().as_millis());
                 } else if let Some(start) = self.protect_start {
                     if self.targets.hit(x, y) != Some(Action::Protect) {
                         self.protect_start = None;
@@ -210,6 +217,9 @@ impl Panel {
                 self.released += 1;
                 if self.released >= 3 {
                     self.down = false;
+                    if let Some(touch) = self.file_touch.take() {
+                        return touch.release(&self.targets, Instant::now().as_millis());
+                    }
                     if self.protect_start.take().is_some() {
                         return Some(Action::Protect);
                     }
@@ -350,6 +360,7 @@ async fn main(spawner: Spawner) -> ! {
         targets: Targets::default(),
         down: false,
         released: 0,
+        file_touch: None,
         protect_start: None,
     };
     View::new(panel.frame, &mut panel.targets, Theme::Sky).notice("Floppy Deck   Checking SD...");
@@ -430,6 +441,10 @@ async fn main(spawner: Spawner) -> ! {
         if let Some(a) = panel.tap()
             && !app.redraw
         {
+            #[cfg(feature = "dev-cdc")]
+            if !matches!(a, Action::Drag(_)) {
+                info!("Action {a:?}");
+            }
             app.act(a);
         }
         if last.elapsed().as_secs() >= 5 {
@@ -471,6 +486,10 @@ async fn main(spawner: Spawner) -> ! {
                 panel.enter_download_mode();
             }
             panel.show(start, end).await;
+            // show already yielded between stripes. Sample the next drag point immediately.
+            if panel.file_touch.is_some() || app.scrolling() {
+                continue;
+            }
         }
         if app.filling() && !usb::HOST.is_busy() {
             embassy_futures::yield_now().await;

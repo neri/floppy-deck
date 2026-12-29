@@ -23,6 +23,16 @@ macro_rules! icon {
     };
 }
 
+mod scroll;
+pub use scroll::{FileScroll, FileTouch};
+use scroll::{ROW_HEIGHT, VIEW_HEIGHT, VISIBLE_ROWS};
+pub const LIST_TOP: i32 = 48;
+const LIST_BOTTOM: i32 = LIST_TOP + VIEW_HEIGHT;
+
+fn list_rect() -> Rectangle {
+    rect(0, LIST_TOP, 320, (LIST_BOTTOM - LIST_TOP) as u32)
+}
+
 pub type Frame = Framebuffer<Color, RawU16, BigEndian, 320, 240, 153600>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,8 +49,8 @@ pub enum Action {
     Eject,
     Confirm,
     Cancel,
-    Prev,
-    Next,
+    Drag(i32),
+    Settle(i32),
     Select(usize),
     New,
     ChooseFormat(&'static Blank),
@@ -53,10 +63,20 @@ pub enum Action {
 }
 
 #[derive(Default)]
-pub struct Targets(Vec<(Rectangle, Action), 10>);
+pub struct Targets {
+    buttons: Vec<(Rectangle, Action), 10>,
+    pub scrolling: bool,
+}
 impl Targets {
+    pub fn file_touch(&self, x: u16, y: u16, now: u64) -> Option<FileTouch> {
+        let tap = self.hit(x, y)?;
+        matches!(tap, Action::Select(_)).then(|| {
+            FileTouch::new(x, y, (!self.scrolling).then_some(tap), now)
+        })
+    }
+
     pub fn hit(&self, x: u16, y: u16) -> Option<Action> {
-        self.0
+        self.buttons
             .iter()
             .find(|(r, _)| r.contains(Point::new(x.into(), y.into())))
             .map(|&(_, a)| a)
@@ -130,7 +150,7 @@ fn rect(x: i32, y: i32, w: u32, h: u32) -> Rectangle {
 }
 impl<'a> View<'a> {
     pub fn new(frame: &'a mut Frame, targets: &'a mut Targets, theme: Theme) -> Self {
-        targets.0.clear();
+        *targets = Targets::default();
         let c = theme.colors();
         frame.clear(c.bg).unwrap();
         Self {
@@ -154,7 +174,7 @@ impl<'a> View<'a> {
         self.label(160 - font.width(s) / 2, y, s, font, color);
     }
     fn target(&mut self, r: Rectangle, a: Action) {
-        self.targets.0.push((r, a)).expect("too many touch targets");
+        self.targets.buttons.push((r, a)).expect("too many touch targets");
     }
     fn button(&mut self, r: Rectangle, s: &str, icon: Icon, a: Option<Action>, primary: bool) {
         let c = self.c;
@@ -368,17 +388,29 @@ impl<'a> View<'a> {
         &mut self,
         path: &str,
         entries: &[crate::storage::browser::Entry],
-        offset: usize,
+        scroll: &FileScroll,
         disk: Option<crate::storage::image::EntryId>,
         can_create: bool,
     ) {
         use Action::*;
         let c = self.c;
-        let h = self.header(&LARGE.fit(path, 210), Up);
+        let h = self.header(&LARGE.fit(path, if can_create { 162 } else { 210 }), Up);
+        if can_create {
+            icon!("plus").draw(self.frame, Point::new(244, 23), h.title, h.bg);
+            self.target(rect(220, 0, 50, 47), New);
+        }
         icon!("x").draw(self.frame, Point::new(294, 23), h.dim, h.bg);
         self.target(rect(270, 0, 50, 47), Home);
-        for (i, entry) in entries.iter().enumerate().skip(offset).take(3) {
-            let y = 48 + 45 * (i - offset) as i32;
+        self.targets.scrolling = scroll.moving();
+        let offset = (scroll.pixels / ROW_HEIGHT) as usize;
+        let shift = scroll.pixels % ROW_HEIGHT;
+        let list = list_rect();
+        for (i, entry) in entries.iter().enumerate().skip(offset).take(VISIBLE_ROWS + 1) {
+            let y = LIST_TOP + ROW_HEIGHT * (i - offset) as i32 - shift;
+            let row = rect(0, y, 320, ROW_HEIGHT as u32).intersection(&list);
+            if row.size.height == 0 {
+                break;
+            }
             let selected = Some(entry.id) == disk;
             let marker = match entry.kind {
                 crate::storage::browser::EntryKind::Dir => icon!("folder"),
@@ -388,40 +420,28 @@ impl<'a> View<'a> {
             };
             let bg = if selected { c.button } else { c.bg };
             if selected {
-                self.fill(rect(0, y, 320, 44), bg);
+                self.fill(row, bg);
             }
-            marker.draw(self.frame, Point::new(23, y + 21), c.title, bg);
+            let mut clipped = self.frame.clipped(&list);
+            marker.draw(&mut clipped, Point::new(23, y + ROW_HEIGHT / 2 - 1), c.title, bg);
             BODY.draw(
-                self.frame,
-                Point::new(44, y + 21),
-                &BODY.fit(&entry.name, 266),
+                &mut clipped,
+                Point::new(44, y + ROW_HEIGHT / 2 - 1),
+                &BODY.fit(&entry.name, 262),
                 if selected { c.title } else { c.ink },
                 bg,
             );
-            self.fill(rect(0, y + 44, 320, 1), c.track);
-            self.target(rect(0, y, 320, 45), Select(i));
+            if y + ROW_HEIGHT <= LIST_BOTTOM {
+                self.fill(rect(0, y + ROW_HEIGHT - 1, 320, 1), c.track);
+            }
+            self.target(row, Select(i));
         }
-        self.button(
-            rect(6, 187, 60, 47),
-            "",
-            icon!("chevron-left"),
-            (offset > 0).then_some(Prev),
-            false,
-        );
-        self.button(
-            rect(73, 187, 60, 47),
-            "",
-            icon!("chevron-right"),
-            (offset + 3 < entries.len()).then_some(Next),
-            false,
-        );
-        self.button(
-            rect(141, 187, 173, 47),
-            "New",
-            icon!("plus"),
-            can_create.then_some(New),
-            true,
-        );
+        let limit = FileScroll::limit(entries.len());
+        if limit > 0 {
+            let height = (VIEW_HEIGHT * VIEW_HEIGHT / (VIEW_HEIGHT + limit)).max(14);
+            let y = LIST_TOP + (VIEW_HEIGHT - height) * scroll.pixels / limit;
+            self.fill(rect(314, y, 4, height as u32), c.title);
+        }
     }
     pub fn notice(&mut self, text: &str) {
         self.label(14, 149, text, BODY, self.c.title);
