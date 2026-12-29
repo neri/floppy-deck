@@ -176,7 +176,7 @@ impl<'d, D: Driver<'d>> DataPipe<'d, D> {
                         count += n;
                         done += len;
                     }
-                    PERF.read.record(count, sd_us, usb_us);
+                    PERF.read.record(count, bs as u32, sd_us, usb_us);
                 }
             }
             DataPhase::Write { lba, blocks } => {
@@ -232,7 +232,7 @@ impl<'d, D: Driver<'d>> DataPipe<'d, D> {
                         }
                         next += n;
                     }
-                    PERF.write.record(count, sd_us, usb_us);
+                    PERF.write.record(count, bs as u32, sd_us, usb_us);
                 } else if blocks != 0 {
                     processor.incomplete_data_out(cb[0]);
                     ok = false;
@@ -267,8 +267,6 @@ const MOTOR_STOP_MS: u32 = 2000;
 const SPIN_UP_MS: u64 = 300;
 const STEP_MS: u64 = 3;
 const SETTLE_MS: u64 = 15;
-/// Time per revolution [ms] (300rpm).
-const ROTATION_MS: u64 = 200;
 
 /// Call before reading/writing each sector. Notifies the sound of head movement and, in realistic speed mode, waits for the mechanical time.
 async fn mechanics(geometry: Option<Geometry>, lba: u32, write: bool) {
@@ -286,7 +284,7 @@ async fn mechanics(geometry: Option<Geometry>, lba: u32, write: bool) {
     let last_access = LAST_ACCESS_MS.swap(now, Ordering::Relaxed);
 
     if sound::speed_emulation() {
-        let mut ms = ROTATION_MS / u64::from(g.sectors_per_track.max(1));
+        let mut ms = 60_000 / u64::from(g.rpm()) / u64::from(g.sectors_per_track.max(1));
         if now.wrapping_sub(last_access) > MOTOR_STOP_MS {
             ms += SPIN_UP_MS;
         }

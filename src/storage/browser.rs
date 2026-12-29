@@ -33,8 +33,8 @@ pub enum EntryKind {
     Dir,
     /// Single-sector candidate. Check the signature on insert.
     BootSector,
-    /// Image file. `None` if the size is not in the format list.
-    Image(Option<&'static Format>),
+    /// Raw image candidate of a supported size.
+    Image(&'static Format),
 }
 
 #[derive(Debug, Clone)]
@@ -49,14 +49,6 @@ pub struct Entry {
     pub read_only: bool,
     /// Position of the entry in the directory (0 for "..").
     pub id: EntryId,
-}
-
-impl Entry {
-    /// Whether it is an insertable image.
-    pub fn is_mountable(&self) -> bool {
-        self.kind == EntryKind::BootSector
-            || matches!(self.kind, EntryKind::Image(Some(f)) if f.supported)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,9 +222,6 @@ where
             })?;
             let Some(entry) = entry else { return Ok(None) };
             if !folder {
-                if !entry.is_mountable() {
-                    return Ok(None);
-                }
                 self.path = ui_path;
                 self.refresh()?;
                 return Ok(Some(ImageSelection { entry, folders }));
@@ -409,6 +398,32 @@ where
         })
     }
 
+    /// Count names that are absent from the UI too, e.g. an incomplete NEW001.IMG.
+    pub fn next_image_number(&mut self) -> Result<Option<u16>, StorageError> {
+        let mut used = [0u8; 125];
+        let mut mark = |name: &str| {
+            let bytes = name.as_bytes();
+            if bytes.len() == 10 && bytes[..3].eq_ignore_ascii_case(b"NEW")
+                && bytes[6..].eq_ignore_ascii_case(b".IMG")
+                && bytes[3..6].iter().all(u8::is_ascii_digit)
+            {
+                let n = bytes[3..6].iter().fold(0usize, |n, b| n * 10 + usize::from(b - b'0'));
+                used[n / 8] |= 1 << (n % 8);
+            }
+        };
+        let folders = self.folders(self.path.len());
+        self.scan_names(&folders, |de, name, long| {
+            mark(name);
+            if long.is_some() {
+                let mut short = String::<24>::new();
+                let _ = write!(short, "{}", de.name);
+                mark(&short);
+            }
+            None::<()>
+        })?;
+        Ok((1..=999).find(|&n| used[n / 8] & (1 << (n % 8)) == 0).map(|n| n as u16))
+    }
+
     /// Create a new file `name` (8.3 format) in the current folder and open it for writing.
     /// Write to it incrementally with [`Self::write_open_file`] and close it with [`Self::close_created_file`].
     pub fn create_file(&mut self, name: &str) -> Result<RawFile, StorageError> {
@@ -512,16 +527,10 @@ fn to_entry(de: &DirEntry, long: Option<&str>) -> Option<Entry> {
 
     let kind = if attr.is_directory() {
         EntryKind::Dir
+    } else if de.size == BLOCK as u32 {
+        EntryKind::BootSector
     } else {
-        let ext = de.name.extension();
-        let raw = ext.eq_ignore_ascii_case(b"IMG") || ext.eq_ignore_ascii_case(b"IMA");
-        if de.size == BLOCK as u32 && (raw || ext.eq_ignore_ascii_case(b"BIN")) {
-            EntryKind::BootSector
-        } else if raw {
-            EntryKind::Image(geometry::detect(de.size))
-        } else {
-            return None;
-        }
+        EntryKind::Image(geometry::detect(de.size).filter(|f| f.supported)?)
     };
 
     let mut name: String<NAME_LEN> = String::new();

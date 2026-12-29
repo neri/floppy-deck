@@ -21,6 +21,10 @@ impl Geometry {
         self.total_sectors() * self.bytes_per_sector as u32
     }
 
+    pub fn rpm(self) -> u16 {
+        if self == PC98.geometry { 360 } else { 300 }
+    }
+
     /// Convert an LBA to (cylinder, head, sector). Sectors are 1-based.
     pub const fn chs(&self, lba: u32) -> (u16, u8, u8) {
         let spt = self.sectors_per_track as u32;
@@ -66,13 +70,17 @@ const fn fmt(
     }
 }
 
-/// List of recognized formats. Initially only 1.44MB is supported (plan section 3.4).
+pub const HD: Format = fmt("1.44M", "2HD", 80, 2, 18, 512, true);
+pub const DD: Format = fmt("720K", "2DD", 80, 2, 9, 512, true);
+pub const PC98: Format = fmt("1.25M", "PC98", 77, 2, 8, 1024, true);
+
+/// Recognized raw image sizes, including unsupported formats for the file list.
 pub const FORMATS: [Format; 6] = [
-    fmt("1.44M", "2HD", 80, 2, 18, 512, true),
+    HD,
     fmt("360K", "2D", 40, 2, 9, 512, false),
-    fmt("720K", "2DD", 80, 2, 9, 512, false),
+    DD,
     fmt("1.2M", "2HC", 80, 2, 15, 512, false),
-    fmt("1.25M", "PC98", 77, 2, 8, 1024, false),
+    PC98,
     fmt("2.88M", "ED", 80, 2, 36, 512, false),
 ];
 

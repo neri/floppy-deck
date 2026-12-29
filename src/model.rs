@@ -13,7 +13,7 @@ use floppy_deck::{
         Disk, bootsector,
         browser::{Browser, EntryKind, MAX_ENTRIES},
         image::{ImageDisk, MountError, RamMode},
-        ramdisk,
+        ramdisk::Blank,
     },
     ui::{Action, Frame, Targets, Theme, View, meter},
     usb::{self, UsbIdentity, command::LinkState},
@@ -26,7 +26,7 @@ pub type Image = ImageDisk<SharedSd>;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Operation {
     Insert(usize),
-    New,
+    New(&'static Blank),
     Protect,
     EnterRam,
     LeaveRam,
@@ -42,6 +42,7 @@ enum Page {
     Files,
     Menu,
     Defaults,
+    Formats,
     Info,
     Confirm(Operation),
     Waiting(Operation),
@@ -52,7 +53,8 @@ enum Page {
 
 struct Creation {
     file: RawFile,
-    block: u32,
+    blank: &'static Blank,
+    lba: u32,
 }
 
 pub struct Drive {
@@ -264,19 +266,19 @@ impl Drive {
             self.page = Page::Waiting(op);
             return Ok(());
         }
-        if op == Operation::New && !self.present() {
+        if matches!(op, Operation::New(_)) && !self.present() {
             self.unavailable();
             return Ok(());
         }
         match op {
             Operation::Insert(i) => self.page = Page::Loading(i),
-            Operation::New => {
+            Operation::New(blank) => {
                 let file = self
                     .sd
                     .borrow_mut()
                     .create_file(&self.name)
                     .map_err(|_| "Cannot create image")?;
-                self.creating = Some(Creation { file, block: 0 });
+                self.creating = Some(Creation { file, blank, lba: 0 });
             }
             Operation::SetDefault { mode, discard } => {
                 // Check after waiting: the transfer itself may have dirtied RAM.
@@ -376,8 +378,9 @@ impl Drive {
                         sd.enter(i).map_err(|_| "Cannot open folder")?;
                         self.offset = 0;
                     }
-                    _ if e.is_mountable() => self.page = Page::Confirm(Operation::Insert(i)),
-                    _ => return Err("Need 1.44 MB or 512 B"),
+                    EntryKind::BootSector | EntryKind::Image(_) => {
+                        self.page = Page::Confirm(Operation::Insert(i));
+                    }
                 }
             }
             EnterRam => self.page = Page::Confirm(Operation::EnterRam),
@@ -390,9 +393,10 @@ impl Drive {
                     self.page = Page::Info;
                     return Ok(());
                 }
-                let mut buf = [0; 512];
-                disk.read(0, &mut buf).map_err(|_| "Read error")?;
-                let b = bootsector::parse(&buf).unwrap();
+                let g = disk.geometry().ok_or("No disk")?;
+                let buf = &mut self.chunk[..usize::from(g.bytes_per_sector)];
+                disk.read(0, buf).map_err(|_| "Read error")?;
+                let b = bootsector::parse(buf).unwrap();
                 self.info.clear();
                 let _ = write!(
                     self.info,
@@ -404,23 +408,14 @@ impl Drive {
                 );
                 self.page = Page::Info;
             }
-            New => {
-                let sd = self.sd.borrow();
-                for i in 1..=999 {
-                    self.name.clear();
-                    let _ = write!(self.name, "NEW{i:03}.IMG");
-                    if !sd.entries().iter().any(|e| {
-                        e.name.eq_ignore_ascii_case(&self.name) || {
-                            let mut short = String::<16>::new();
-                            let _ = write!(short, "{}", e.short);
-                            short.eq_ignore_ascii_case(&self.name)
-                        }
-                    }) {
-                        self.page = Page::Confirm(Operation::New);
-                        return Ok(());
-                    }
-                }
-                return Err("No free name");
+            New => self.page = Page::Formats,
+            ChooseFormat(blank) => {
+                let i = self.sd.borrow_mut().next_image_number()
+                    .map_err(|_| "Cannot read folder")?
+                    .ok_or("No free name")?;
+                self.name.clear();
+                let _ = write!(self.name, "NEW{i:03}.IMG");
+                self.page = Page::Confirm(Operation::New(blank));
             }
             Theme => {
                 self.theme = match self.theme {
@@ -450,7 +445,7 @@ impl Drive {
                     Page::Confirm(op) | Page::Waiting(op) => match op {
                         Operation::Reader | Operation::Download => Page::Menu,
                         Operation::SetDefault { .. } => Page::Defaults,
-                        Operation::Insert(_) | Operation::New => Page::Files,
+                        Operation::Insert(_) | Operation::New(_) => Page::Files,
                         Operation::Protect
                         | Operation::EnterRam
                         | Operation::LeaveRam
@@ -483,13 +478,18 @@ impl Drive {
         if self.last_access.elapsed().as_millis() < 100 {
             return;
         }
-        for (i, sector) in self.chunk.chunks_exact_mut(512).enumerate() {
-            ramdisk::blank_sector(c.block + i as u32, sector);
+        let g = c.blank.format.geometry;
+        let size = usize::from(g.bytes_per_sector);
+        let remaining = (g.total_sectors() - c.lba) as usize * size;
+        let len = remaining.min(self.chunk.len());
+        let chunk = &mut self.chunk[..len];
+        for sector in chunk.chunks_exact_mut(size) {
+            c.blank.sector(c.lba, sector);
+            c.lba += 1;
         }
         let mut sd = self.sd.borrow_mut();
-        let result = sd.write_open_file(c.file, &self.chunk);
-        c.block += 8;
-        if result.is_err() || c.block == 2880 {
+        let result = sd.write_open_file(c.file, chunk);
+        if result.is_err() || c.lba == g.total_sectors() {
             let closed = sd.close_created_file(c.file);
             self.creating = None;
             self.redraw = true;
@@ -505,7 +505,7 @@ impl Drive {
                 self.offset = 0;
                 Page::Error("Create failed - check SD")
             };
-        } else if c.block.is_multiple_of(144) {
+        } else if c.lba.is_multiple_of(72) {
             self.redraw = true;
         }
     }
@@ -645,7 +645,7 @@ impl Drive {
             self.redraw = false;
             let mut v = View::new(frame, targets, self.theme).with_ram(ram);
             if let Some(c) = &self.creating {
-                v.progress(&self.name, c.block * 100 / 2880);
+                v.progress(&self.name, c.lba * 100 / c.blank.format.geometry.total_sectors());
             } else {
                 match self.page {
                     Page::Drive => {
@@ -721,10 +721,11 @@ impl Drive {
                         },
                         Some("Discard"),
                     ),
-                    Page::Confirm(Operation::New) => v.dialog(
+                    Page::Formats => v.formats(),
+                    Page::Confirm(Operation::New(blank)) => v.dialog(
                         "New image",
                         &self.name,
-                        "Blank FAT12 / 1.44 MB",
+                        &heapless::format!(32; "Blank FAT12 / {}  {}", blank.format.label, blank.format.kind).unwrap(),
                         Some("Create"),
                     ),
                     Page::Loading(i) => {
@@ -766,6 +767,10 @@ impl Drive {
                     Page::Confirm(Operation::Insert(i)) => {
                         let sd = self.sd.borrow();
                         let entry = &sd.entries()[i];
+                        let mut entry_format = String::<32>::new();
+                        if let EntryKind::Image(f) = entry.kind {
+                            let _ = write!(entry_format, "{}  {}  {} B/sector", f.label, f.kind, f.geometry.bytes_per_sector);
+                        }
                         let boot = entry.kind == EntryKind::BootSector;
                         v.dialog(
                             if boot {
@@ -779,7 +784,7 @@ impl Drive {
                             } else if boot {
                                 "512 B   Virtual 1.44 MB   RO"
                             } else {
-                                "1.44 MB  2HD"
+                                entry_format.as_str()
                             },
                             Some("Insert"),
                         );
@@ -808,7 +813,7 @@ impl Drive {
                     Page::Flashing => v.download_mode(),
                     Page::Waiting(op) => v.wait_for_usb(match op {
                         Operation::Insert(_) => "Insert disk",
-                        Operation::New => "New image",
+                        Operation::New(_) => "New image",
                         Operation::EnterRam => "Enter RAM mode",
                         Operation::LeaveRam => "Exit RAM mode",
                         Operation::SetDefault { .. } => "Default mode",

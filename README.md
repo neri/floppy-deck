@@ -7,9 +7,9 @@ Firmware that turns an M5Stack CoreS3 into a USB floppy drive emulator.
 ## Quick start
 
 1. Prepare a microSD card with an MBR partition table and a FAT16 or FAT32 first partition.
-2. Create a `FLOPPY` folder at the root of that partition. Copy your raw, headerless 1.44 MB floppy images into it. Each file must be exactly 1,474,560 bytes and have an `.img` or `.ima` extension.
+2. Create a `FLOPPY` folder at the root of that partition. Copy only raw, headerless floppy images into it. Floppy Deck recognizes 720 KB (737,280 bytes), PC-98 1.25 MB (1,261,568 bytes), and 1.44 MB (1,474,560 bytes) by file size. Any extension works, including no extension.
 3. Insert the card into the CoreS3, [flash the firmware](#build-and-flash), and connect the CoreS3 to your PC over USB.
-4. Tap **Files**, select an image, then tap **Insert**. To start with a blank FAT12 disk, tap **Files → New → Create**.
+4. Tap **Files**, select an image, then tap **Insert**. To start with a blank FAT12 disk, tap **Files → New**, choose a capacity, then tap **Create**.
 
 ## Touch controls
 

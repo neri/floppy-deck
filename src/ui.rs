@@ -10,6 +10,7 @@ use embedded_graphics::{
     primitives::{PrimitiveStyle, Rectangle, RoundedRectangle},
 };
 use heapless::Vec;
+use crate::storage::{geometry, ramdisk::{BLANKS, Blank}};
 
 const PURPLE: Color = rgb(0x6936c4);
 
@@ -42,6 +43,7 @@ pub enum Action {
     Next,
     Select(usize),
     New,
+    ChooseFormat(&'static Blank),
     Theme,
     Speed,
     Sound,
@@ -282,6 +284,14 @@ impl<'a> View<'a> {
         if dirty {
             self.label(89 + LARGE.width(&name), 76, "*", LARGE, c.title);
         }
+        let mut detail = heapless::String::<32>::new();
+        if let Some(d) = disk {
+            use core::fmt::Write;
+            let g = d.geometry;
+            if let Some(f) = geometry::detect(g.total_bytes()) {
+                let _ = write!(detail, "{}  {}  {}/{}/{}", f.label, f.kind, g.cylinders, g.heads, g.sectors_per_track);
+            }
+        }
         self.label(
             85,
             103,
@@ -298,7 +308,7 @@ impl<'a> View<'a> {
             } else if disk.is_some_and(|d| d.is_boot_sector()) {
                 "BOOT  512 B  1.44M"
             } else if disk.is_some() {
-                "1.44M  2HD  80/2/18"
+                detail.as_str()
             } else {
                 "Select an image"
             },
@@ -374,7 +384,6 @@ impl<'a> View<'a> {
                 crate::storage::browser::EntryKind::Dir => icon!("folder"),
                 crate::storage::browser::EntryKind::Parent => icon!("arrow-back-up"),
                 _ if selected => icon!("check"),
-                _ if !entry.is_mountable() => icon!("alert-triangle"),
                 _ => icon!("device-floppy"),
             };
             let bg = if selected { c.button } else { c.bg };
@@ -478,6 +487,18 @@ impl<'a> View<'a> {
                 Some(action),
                 action == Action::Defaults,
             );
+        }
+    }
+    pub fn formats(&mut self) {
+        self.header("New FAT12 image", Action::Files);
+        for (i, blank) in BLANKS.iter().enumerate() {
+            let y = 48 + i as i32 * 60;
+            let f = blank.format;
+            let detail = heapless::format!(32; "{}   {} B/sector", f.kind, f.geometry.bytes_per_sector).unwrap();
+            self.label(24, y + 30, f.label, LARGE, self.c.title);
+            self.label(115, y + 30, &detail, BODY, self.c.ink);
+            self.fill(rect(0, y + 59, 320, 1), self.c.track);
+            self.target(rect(0, y, 320, 60), Action::ChooseFormat(blank));
         }
     }
     pub fn defaults(&mut self, current: DriveMode) {

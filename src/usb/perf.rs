@@ -16,6 +16,7 @@ pub struct DirPerf {
     pub commands: AtomicU32,
     /// Blocks (sectors) transferred.
     pub blocks: AtomicU32,
+    bytes: AtomicU32,
     /// Largest number of blocks in one command.
     pub max_blocks: AtomicU32,
     /// Time on the SD card [µs].
@@ -29,6 +30,7 @@ impl DirPerf {
         Self {
             commands: AtomicU32::new(0),
             blocks: AtomicU32::new(0),
+            bytes: AtomicU32::new(0),
             max_blocks: AtomicU32::new(0),
             sd_us: AtomicU32::new(0),
             usb_us: AtomicU32::new(0),
@@ -36,25 +38,26 @@ impl DirPerf {
     }
 
     fn reset(&self) {
-        for c in [&self.commands, &self.blocks, &self.max_blocks, &self.sd_us, &self.usb_us] {
+        for c in [&self.commands, &self.blocks, &self.bytes, &self.max_blocks, &self.sd_us, &self.usb_us] {
             c.store(0, Ordering::Relaxed);
         }
     }
 
     /// Record one command's data phase.
-    pub fn record(&self, blocks: u32, sd_us: u32, usb_us: u32) {
+    pub fn record(&self, blocks: u32, block_size: u32, sd_us: u32, usb_us: u32) {
         if blocks == 0 {
             return;
         }
         self.commands.fetch_add(1, Ordering::Relaxed);
         self.blocks.fetch_add(blocks, Ordering::Relaxed);
+        self.bytes.fetch_add(blocks * block_size, Ordering::Relaxed);
         self.max_blocks.fetch_max(blocks, Ordering::Relaxed);
         self.sd_us.fetch_add(sd_us, Ordering::Relaxed);
         self.usb_us.fetch_add(usb_us, Ordering::Relaxed);
     }
 
     /// One report line, e.g. `R 120 cmd 2880 blk (max 8) | SD 1234 ms (428 us/blk) | USB ... | 260 KB/s`.
-    fn line(&self, label: &str, block_size: u32) -> String<128> {
+    fn line(&self, label: &str) -> String<128> {
         use core::fmt::Write;
         let commands = self.commands.load(Ordering::Relaxed);
         let blocks = self.blocks.load(Ordering::Relaxed);
@@ -72,7 +75,7 @@ impl DirPerf {
             per_block(sd_us, blocks),
             usb_us / 1000,
             per_block(usb_us, blocks),
-            kb_per_s(u64::from(blocks) * u64::from(block_size), u64::from(sd_us) + u64::from(usb_us)),
+            kb_per_s(u64::from(self.bytes.load(Ordering::Relaxed)), u64::from(sd_us) + u64::from(usb_us)),
         );
         s
     }
@@ -98,7 +101,7 @@ impl Perf {
         self.since_ms.store(Instant::now().as_millis() as u32, Ordering::Relaxed);
     }
 
-    /// Report lines (for the log). Block size is assumed to be 512 bytes.
+    /// Report lines (for the log).
     pub fn lines(&self) -> [String<128>; 3] {
         use core::fmt::Write;
         let elapsed_ms = (Instant::now().as_millis() as u32).wrapping_sub(self.since_ms.load(Ordering::Relaxed));
@@ -113,7 +116,7 @@ impl Perf {
             "perf: {} ms since reset, {} ms in data phases",
             elapsed_ms, busy_ms
         );
-        [head, self.read.line("R", 512), self.write.line("W", 512)]
+        [head, self.read.line("R"), self.write.line("W")]
     }
 
     pub fn log(&self) {

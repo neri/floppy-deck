@@ -36,6 +36,7 @@ impl Sense {
     pub const INVALID_COMMAND: Sense = Sense::new(0x05, 0x20, 0x00);
     pub const LBA_OUT_OF_RANGE: Sense = Sense::new(0x05, 0x21, 0x00);
     pub const INVALID_FIELD: Sense = Sense::new(0x05, 0x24, 0x00);
+    pub const INVALID_PARAMETER: Sense = Sense::new(0x05, 0x26, 0x00);
     pub const MEDIUM_CHANGED: Sense = Sense::new(0x06, 0x28, 0x00);
     pub const WRITE_PROTECTED: Sense = Sense::new(0x07, 0x27, 0x00);
     pub const DATA_PHASE_ERROR: Sense = Sense::new(0x0B, 0x4B, 0x00);
@@ -406,7 +407,7 @@ pub struct Processor {
 }
 
 /// Maximum drive capacity (for READ FORMAT CAPACITIES when no medium is present).
-const DRIVE_MAX: Geometry = geometry::FORMATS[0].geometry;
+const DRIVE_MAX: Geometry = geometry::HD.geometry;
 
 /// Value used to fill the medium on FORMAT UNIT (initial value for IBM-format formatting).
 const FORMAT_FILL: u8 = 0xF6;
@@ -704,7 +705,7 @@ impl Processor {
             p[5] = g.sectors_per_track;
             p[6..8].copy_from_slice(&g.bytes_per_sector.to_be_bytes());
             p[8..10].copy_from_slice(&g.cylinders.to_be_bytes());
-            p[28..30].copy_from_slice(&300u16.to_be_bytes()); // Rotation speed [rpm]
+            p[28..30].copy_from_slice(&g.rpm().to_be_bytes()); // Rotation speed [rpm]
             len += 32;
         } else if page != 0x3F && page != 0x05 && page != 0x08 && page != 0x1C {
             return Err(Sense::INVALID_FIELD);
@@ -760,7 +761,16 @@ impl Processor {
         disk: &mut impl Disk,
     ) -> Result<(), Sense> {
         let g = self.require_geometry(disk)?;
-        if data.len() < 12 || cb.len() < 3 {
+        // An image cannot change size. Accept only the descriptor advertised
+        // for this medium, before overwriting any sectors (UFI §4.1).
+        if data.len() != 12
+            || be16(&data[2..]) != 8
+            || be32(&data[4..]) != g.total_sectors()
+            || be32(&data[8..]) != u32::from(g.bytes_per_sector)
+        {
+            return Err(Sense::INVALID_PARAMETER);
+        }
+        if cb.len() < 3 {
             return Err(Sense::INVALID_FIELD);
         }
         let single_track = data[1] & 0x10 != 0;

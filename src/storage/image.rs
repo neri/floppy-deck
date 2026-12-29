@@ -8,7 +8,7 @@ use heapless::{String, Vec};
 
 use super::browser::{Entry, EntryKind, NAME_LEN};
 use super::fat::{self, BLOCK, BlockReader, Extent, FatError, MAX_EXTENTS};
-use super::geometry::{FORMATS, Geometry};
+use super::geometry::{Geometry, HD};
 use super::{Disk, DiskError};
 
 /// Raw SD block reads/writes.
@@ -212,9 +212,9 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
                 if sector[510..] != [0x55, 0xaa] {
                     return Err(MountError::InvalidSignature);
                 }
-                (FORMATS[0].geometry, Backing::BootSector(sector), 0)
+                (HD.geometry, Backing::BootSector(sector), 0)
             }
-            EntryKind::Image(Some(format))
+            EntryKind::Image(format)
                 if format.supported && entry.size == format.geometry.total_bytes() =>
             {
                 let extents = self.raw_extents(id, entry.size)?;
@@ -373,13 +373,11 @@ impl<R: RawBlocks + 'static> Disk for ImageDisk<R> {
         if self.is_write_protected() {
             return Err(DiskError::Write);
         }
+        let geometry = self.geometry().ok_or(DiskError::NoMedium)?;
+        if lba >= geometry.total_sectors() || buf.len() != usize::from(geometry.bytes_per_sector) {
+            return Err(DiskError::Write);
+        }
         if self.ram != RamMode::Off {
-            let geometry = self.geometry().ok_or(DiskError::NoMedium)?;
-            if lba >= geometry.total_sectors()
-                || buf.len() != usize::from(geometry.bytes_per_sector)
-            {
-                return Err(DiskError::Write);
-            }
             let blocks = buf.len() / BLOCK;
             let first = lba as usize * blocks;
             let dst = self.cache[..self.cached_blocks]
@@ -391,8 +389,7 @@ impl<R: RawBlocks + 'static> Disk for ImageDisk<R> {
             self.ram = RamMode::Dirty;
             return Ok(());
         }
-        let (_, m) = self.physical(lba, 0)?;
-        let blocks = u32::from(m.geometry.bytes_per_sector) / BLOCK as u32;
+        let blocks = u32::from(geometry.bytes_per_sector) / BLOCK as u32;
         for k in 0..blocks {
             let (phys, _) = self.physical(lba, k)?;
             let chunk: &[u8; BLOCK] = (&buf[k as usize * BLOCK..(k as usize + 1) * BLOCK])
