@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run after Menu -> Download, or after manually entering ROM download mode.
+# Run after Menu -> System -> Download, or after manually entering ROM download mode.
 set -euo pipefail
 tools="$(cd "$(dirname "$0")" && pwd)"
 port="${ESPFLASH_PORT:-}"
@@ -7,7 +7,7 @@ if [[ -z "$port" ]]; then
     shopt -s nullglob
     ports=(/dev/serial/by-id/usb-Espressif_*)
     if (( ${#ports[@]} != 1 )); then
-        echo "Use Menu > Download, then set ESPFLASH_PORT to the CoreS3 ROM port." >&2
+        echo "Use Menu > System > Download, then set ESPFLASH_PORT to the CoreS3 ROM port." >&2
         exit 1
     fi
     port="${ports[0]}"

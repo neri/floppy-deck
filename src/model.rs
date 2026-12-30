@@ -41,6 +41,7 @@ enum Page {
     Drive,
     Files,
     Menu,
+    System,
     Defaults,
     Formats,
     Info,
@@ -313,7 +314,7 @@ impl Drive {
                 self.eject();
                 self.save()?;
             }
-            Operation::Reader => system::reboot_to_reader(),
+            Operation::Reader => system::reboot_to_reader(self.config.auto_off),
             Operation::Download => self.page = Page::Flashing,
         }
         Ok(())
@@ -337,6 +338,7 @@ impl Drive {
         match a {
             Home => self.page = Page::Drive,
             Menu => self.page = Page::Menu,
+            System => self.page = Page::System,
             Defaults => {
                 if self.cid.is_none() {
                     return Err("Check SD, retry Files");
@@ -433,7 +435,6 @@ impl Drive {
                     self::Theme::Sky => self::Theme::Orange,
                     self::Theme::Orange => self::Theme::Sky,
                 };
-                self.page = Page::Drive;
             }
             Sound => {
                 if !self.audio {
@@ -442,6 +443,10 @@ impl Drive {
                 self.config.volume = (self.config.volume + 1) % 4;
                 sound::set_volume(self.config.volume);
                 sound::post(Event::Insert);
+                self.save()?;
+            }
+            AutoOff => {
+                self.config.auto_off = self.config.auto_off.next();
                 self.save()?;
             }
             Speed => {
@@ -454,7 +459,8 @@ impl Drive {
             Cancel => {
                 self.page = match self.page {
                     Page::Confirm(op) | Page::Waiting(op) => match op {
-                        Operation::Reader | Operation::Download => Page::Menu,
+                        Operation::Reader => Page::Menu,
+                        Operation::Download => Page::System,
                         Operation::SetDefault { .. } => Page::Defaults,
                         Operation::Insert(_) | Operation::New(_) => Page::Files,
                         Operation::Protect
@@ -702,43 +708,12 @@ impl Drive {
                             !sd.truncated() && sd.entries().len() < MAX_ENTRIES,
                         );
                     }
-                    Page::Menu => v.menu([
-                        (
-                            match self.config.drive_mode() {
-                                DriveMode::Ram => "Default: RAM",
-                                DriveMode::ReadOnly => "Default: RO",
-                                DriveMode::ReadWrite => "Default: R/W",
-                            },
-                            Action::Defaults,
-                        ),
-                        (
-                            if self.config.speed_emulation {
-                                "Speed: Real"
-                            } else {
-                                "Speed: Fast"
-                            },
-                            Action::Speed,
-                        ),
-                        (
-                            if self.audio {
-                                ["Sound: Off", "Sound: 1", "Sound: 2", "Sound: 3"]
-                                    [self.config.volume as usize]
-                            } else {
-                                "Sound: N/A"
-                            },
-                            Action::Sound,
-                        ),
-                        (
-                            if self.theme == Theme::Sky {
-                                "Theme: Dark"
-                            } else {
-                                "Theme: Light"
-                            },
-                            Action::Theme,
-                        ),
-                        ("SD reader", Action::Reader),
-                        ("Download", Action::Download),
-                    ]),
+                    Page::Menu => v.drive_menu(
+                        self.config.drive_mode(),
+                        self.config.speed_emulation,
+                        self.audio.then_some(self.config.volume),
+                    ),
+                    Page::System => v.system_menu(self.theme, self.config.auto_off.label()),
                     Page::Defaults => v.defaults(self.config.drive_mode()),
                     Page::Confirm(Operation::SetDefault { mode, .. }) => v.dialog(
                         "Discard RAM changes?",

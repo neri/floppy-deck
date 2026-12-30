@@ -40,6 +40,7 @@ pub enum Action {
     Home,
     Files,
     Menu,
+    System,
     Defaults,
     SetDefault(DriveMode),
     Info,
@@ -56,6 +57,7 @@ pub enum Action {
     ChooseFormat(&'static Blank),
     Theme,
     Speed,
+    AutoOff,
     Sound,
     Reader,
     Download,
@@ -486,29 +488,61 @@ impl<'a> View<'a> {
         self.fill(rect(16, 148, 288, 12), self.c.track);
         self.fill(rect(16, 148, 288 * percent / 100, 12), self.c.accent);
     }
-    pub fn menu(&mut self, items: [(&str, Action); 6]) {
-        self.header("Menu", Action::Home);
-        for (i, (text, action)) in items.into_iter().enumerate() {
-            self.button(
-                rect(6 + (i % 2) as i32 * 157, 54 + (i / 2) as i32 * 62, 151, 56),
-                text,
-                match action {
-                    Action::Theme if self.c.bg == Color::WHITE => icon!("moon"),
-                    Action::Theme => icon!("sun"),
-                    Action::Speed => icon!("gauge"),
-                    Action::Sound if matches!(text, "Sound: Off" | "Sound: N/A") => {
-                        icon!("volume-off")
-                    }
-                    Action::Sound => icon!("volume"),
-                    Action::Download => icon!("download"),
-                    Action::Reader => icon!("device-sd-card"),
-                    _ => icon!("device-floppy"),
-                },
-                Some(action),
-                action == Action::Defaults,
-            );
+    fn menu_tabs(&mut self, active: Action) {
+        let c = self.header("", Action::Home);
+        for (x, label, action) in [(50, "Drive", Action::Menu), (185, "System", Action::System)] {
+            let selected = action == active;
+            let fg = if selected { c.title } else { c.dim };
+            LARGE.draw(self.frame, Point::new(x + (135 - LARGE.width(label)) / 2, 23), label, fg, c.bg);
+            if selected {
+                self.fill(rect(x + 6, 43, 123, 4), fg);
+            } else {
+                self.target(rect(x, 0, 135, 48), action);
+            }
         }
     }
+
+    fn setting(&mut self, r: Rectangle, icon: Icon, name: &str, value: &str, action: Action) {
+        let c = self.c;
+        RoundedRectangle::with_equal_corners(r, Size::new(6, 6))
+            .into_styled(PrimitiveStyle::with_fill(c.button))
+            .draw(self.frame)
+            .unwrap();
+        let mid = r.center();
+        let x = mid.x - (BODY.width(name) + 30) / 2;
+        icon.draw(self.frame, Point::new(x + 12, mid.y - 12), c.dim, c.button);
+        BODY.draw(self.frame, Point::new(x + 30, mid.y - 12), name, c.dim, c.button);
+        LARGE.draw(self.frame, Point::new(mid.x - LARGE.width(value) / 2, mid.y + 13), value, c.title, c.button);
+        self.target(r, action);
+    }
+
+    pub fn drive_menu(&mut self, mode: DriveMode, real: bool, volume: Option<u8>) {
+        self.menu_tabs(Action::Menu);
+        let mode = match mode {
+            DriveMode::Ram => "RAM",
+            DriveMode::ReadOnly => "RO",
+            DriveMode::ReadWrite => "R/W",
+        };
+        self.setting(rect(6, 54, 151, 58), icon!("device-floppy"), "Default", mode, Action::Defaults);
+        let speed = if real { "Real" } else { "Fast" };
+        self.setting(rect(163, 54, 151, 58), icon!("gauge"), "Speed", speed, Action::Speed);
+        let sound = volume.map_or("N/A", |v| ["Off", "1", "2", "3"][v as usize]);
+        let icon = if volume.unwrap_or(0) == 0 { icon!("volume-off") } else { icon!("volume") };
+        self.setting(rect(6, 118, 308, 58), icon, "Sound", sound, Action::Sound);
+        self.button(rect(6, 182, 308, 52), "SD reader", icon!("device-sd-card"), Some(Action::Reader), false);
+    }
+
+    pub fn system_menu(&mut self, theme: Theme, timeout: &str) {
+        self.menu_tabs(Action::System);
+        let (icon, name) = match theme {
+            Theme::Sky => (icon!("sun"), "Light"),
+            Theme::Orange => (icon!("moon"), "Dark"),
+        };
+        self.setting(rect(6, 54, 151, 122), icon, "Theme", name, Action::Theme);
+        self.setting(rect(163, 54, 151, 122), icon!("usb"), "Auto off", timeout, Action::AutoOff);
+        self.button(rect(6, 182, 308, 52), "Download", icon!("download"), Some(Action::Download), false);
+    }
+
     pub fn formats(&mut self) {
         self.header("New FAT12 image", Action::Files);
         for (i, blank) in BLANKS.iter().enumerate() {

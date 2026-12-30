@@ -44,6 +44,18 @@ pub fn sd_power(bus: &mut Bus) -> Result<(), Error> {
     Delay::new().delay_millis(10);
     Ok(())
 }
+
+pub fn vbus_good(bus: &mut Bus) -> Result<bool, Error> {
+    let mut status = [0];
+    bus.write_read(AXP, &[0x00], &mut status)?;
+    Ok(status[0] & (1 << 5) != 0)
+}
+
+pub fn shutdown(bus: &mut Bus) -> Result<(), Error> {
+    // AXP2101 common configuration, software power-off.
+    update(bus, AXP, 0x10, 1, 1)
+}
+
 pub fn battery(bus: &mut Bus) -> Option<u8> {
     let mut value = [0];
     bus.write_read(AXP, &[0], &mut value).ok()?;

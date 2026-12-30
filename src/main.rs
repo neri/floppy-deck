@@ -13,6 +13,7 @@ use esp_hal::{
     timer::timg::TimerGroup,
 };
 use floppy_deck::{
+    auto_off::{IdleTimer, Timeout},
     board::{
         cores3::{
             self,
@@ -162,6 +163,8 @@ fn leak_str(cell: &'static StaticCell<String<32>>, s: &str) -> &'static str {
 }
 
 struct Panel {
+    idle: IdleTimer,
+    next_power_check: u64,
     bus: cores3::Bus,
     lcd: display::Lcd,
     frame: &'static mut Frame,
@@ -172,6 +175,26 @@ struct Panel {
     protect_start: Option<Instant>,
 }
 impl Panel {
+    fn check_power(&mut self, timeout: Timeout, blocked: bool) {
+        let busy = self.down || blocked || usb::HOST.is_busy();
+        if busy {
+            self.idle.reset();
+        }
+        let now = Instant::now().as_millis();
+        if now < self.next_power_check {
+            return;
+        }
+        self.next_power_check = now + 250;
+        let powered = power::vbus_good(&mut self.bus).ok();
+        // Sample VBUS even during transfers so a subsequent disconnect is recognized.
+        if self.idle.poll(now, powered, timeout) && !busy {
+            self.idle.reset();
+            if let Err(e) = power::shutdown(&mut self.bus) {
+                log::warn!("Power off failed: {e:?}");
+            }
+        }
+    }
+
     fn enter_download_mode(&mut self) -> ! {
         // Finish the entire LCD transfer before resetting. Do not yield to the
         // storage task between the idle check and USB disconnect.
@@ -238,7 +261,13 @@ impl Panel {
     }
 }
 
-async fn reader(spawner: Spawner, card: display::Card, pins: UsbPins, mut panel: Panel) -> ! {
+async fn reader(
+    spawner: Spawner,
+    card: display::Card,
+    pins: UsbPins,
+    mut panel: Panel,
+    timeout: Timeout,
+) -> ! {
     static READER: StaticCell<RefCell<SdReader>> = StaticCell::new();
     let blocks = sd::initialize(&card);
     let disk: &'static RefCell<SdReader> = READER.init(RefCell::new(ReaderDisk::new(card, blocks)));
@@ -316,6 +345,7 @@ async fn reader(spawner: Spawner, card: display::Card, pins: UsbPins, mut panel:
             Some(Action::Confirm) if screen == Screen::Confirm => screen = Screen::Waiting,
             _ => {}
         }
+        panel.check_power(timeout, false);
         Timer::after_millis(12).await;
     }
 }
@@ -354,6 +384,8 @@ async fn main(spawner: Spawner) -> ! {
         mosi: p.GPIO37,
     });
     let mut panel = Panel {
+        idle: IdleTimer::default(),
+        next_power_check: 0,
         bus,
         lcd,
         frame: FRAME.take(),
@@ -363,6 +395,7 @@ async fn main(spawner: Spawner) -> ! {
         file_touch: None,
         protect_start: None,
     };
+    panel.check_power(Timeout::Off, false); // Observe VBUS before SD initialization.
     View::new(panel.frame, &mut panel.targets, Theme::Sky).notice("Floppy Deck   Checking SD...");
     panel.show(0, 240).await;
     power::backlight(&mut panel.bus).expect("DLDO1");
@@ -371,8 +404,8 @@ async fn main(spawner: Spawner) -> ! {
         dp: p.GPIO20,
         dm: p.GPIO19,
     };
-    if system::take_reader_request() {
-        reader(spawner, card, pins, panel).await;
+    if let Some(timeout) = system::take_reader_request() {
+        reader(spawner, card, pins, panel, timeout).await;
     }
     static SD: StaticCell<SharedSd> = StaticCell::new();
     static IMAGE: StaticCell<RefCell<SdImage>> = StaticCell::new();
@@ -447,6 +480,7 @@ async fn main(spawner: Spawner) -> ! {
             }
             app.act(a);
         }
+        panel.check_power(app.config.auto_off, app.creating());
         if last.elapsed().as_secs() >= 5 {
             let b = power::battery(&mut panel.bus);
             if app.battery != b {

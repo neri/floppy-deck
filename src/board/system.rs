@@ -1,22 +1,27 @@
 //! Reboot, and the boot mode flag carried across a reboot.
 
+use crate::auto_off::Timeout;
 use esp_hal::peripherals::{LPWR, USB_DEVICE, USB_WRAP};
 
-/// Value placed in `RTC_CNTL_STORE0` to boot into SD reader mode ("SDRD").
+/// Value placed in `RTC_CNTL_STORE0` to boot into SD reader mode ("SDR" plus timeout in seconds).
 ///
 /// STORE0 is a "reserved" general-purpose register that neither esp-hal nor the ESP-IDF bootloader uses
 /// (STORE1-7 hold the clock calibration, boot time, XTAL/APB frequency, wake entry and RTC memory CRC).
 /// It survives a software reset and is cleared by a power-on reset, so turning the power off always
 /// returns to the normal (floppy) mode.
-const READER_MAGIC: u32 = 0x5344_5244;
+const READER_MAGIC: u32 = 0x5344_5200;
 
 /// Whether this boot should run SD reader mode. Clears the flag, so the next reboot returns to normal mode.
-pub fn take_reader_request() -> bool {
+pub fn take_reader_request() -> Option<Timeout> {
     let regs = LPWR::regs();
     let value = regs.store0().read().bits();
     // SAFETY: STORE0 is a plain 32-bit general-purpose register with no side effects.
     regs.store0().write(|w| unsafe { w.bits(0) });
-    value == READER_MAGIC
+    if value & !0xff == READER_MAGIC {
+        Timeout::from_seconds(value as u8)
+    } else {
+        None
+    }
 }
 
 /// Normal reboot.
@@ -26,9 +31,11 @@ pub fn reboot() -> ! {
 }
 
 /// Reboot into SD reader mode (the whole card is exposed over USB). Only that one boot runs it.
-pub fn reboot_to_reader() -> ! {
+pub fn reboot_to_reader(timeout: Timeout) -> ! {
     // SAFETY: STORE0 is a plain 32-bit general-purpose register with no side effects.
-    LPWR::regs().store0().write(|w| unsafe { w.bits(READER_MAGIC) });
+    LPWR::regs()
+        .store0()
+        .write(|w| unsafe { w.bits(READER_MAGIC | timeout as u32) });
     reboot()
 }
 

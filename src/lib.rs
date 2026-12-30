@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod auto_off;
 pub mod board;
 pub mod config;
 pub mod logger;

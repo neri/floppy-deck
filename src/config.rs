@@ -7,6 +7,7 @@ use core::fmt::Write;
 
 use heapless::String;
 
+use crate::auto_off::Timeout;
 use crate::storage::browser::MAX_DEPTH;
 
 /// Config file name (8.3 format).
@@ -38,6 +39,7 @@ pub struct Config {
     pub volume: u8,
     /// Realistic speed mode (slow down to the speed of a real floppy drive).
     pub speed_emulation: bool,
+    pub auto_off: Timeout,
     /// USB mass storage mode ("ufi-cbi" / "ufi-bot" / "scsi").
     pub usb_mode: String<16>,
     pub usb_vid: u16,
@@ -73,6 +75,7 @@ impl Config {
             ram_mode: false,
             volume: 2,
             speed_emulation: false,
+            auto_off: Timeout::default(),
             usb_mode: s(d.usb_mode),
             usb_vid: d.usb_vid,
             usb_pid: d.usb_pid,
@@ -118,6 +121,12 @@ impl Config {
                 "ram_mode" => set_bool(&mut self.ram_mode, value),
                 "volume" => value.parse::<u8>().map(|v| self.volume = v.min(3)).is_ok(),
                 "speed_emulation" => set_bool(&mut self.speed_emulation, value),
+                "auto_off" => value
+                    .parse()
+                    .ok()
+                    .and_then(Timeout::from_seconds)
+                    .map(|t| self.auto_off = t)
+                    .is_some(),
                 "usb_mode" => set_str(&mut self.usb_mode, value),
                 "usb_vid" => set_hex(&mut self.usb_vid, value),
                 "usb_pid" => set_hex(&mut self.usb_pid, value),
@@ -153,6 +162,8 @@ impl Config {
              volume={}\n\
              # Emulate the speed of a real floppy drive (1/0)\n\
              speed_emulation={}\n\
+             # Idle seconds after USB power loss (0=off, 10, 30, 60, 180)\n\
+             auto_off={}\n\
              # USB mode: ufi-cbi (USB floppy) / ufi-bot / scsi (removable disk)\n\
              # Changes to usb_* take effect after a restart.\n\
              usb_mode={}\n\
@@ -168,6 +179,7 @@ impl Config {
             self.ram_mode as u8,
             self.volume,
             self.speed_emulation as u8,
+            self.auto_off as u8,
             self.usb_mode,
             self.usb_vid,
             self.usb_pid,
