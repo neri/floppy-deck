@@ -2,6 +2,7 @@
 
 pub mod bootsector;
 pub mod browser;
+mod exfat;
 pub mod fat;
 pub mod geometry;
 pub mod image;

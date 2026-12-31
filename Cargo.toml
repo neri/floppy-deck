@@ -34,6 +34,7 @@ mipidsi           = "0.10.0"
 
 # MicroSD + FAT
 embedded-sdmmc = { version = "0.10.0", default-features = false, features = ["log"] }
+exfat-embedded = "=0.1.3"
 
 # USB
 embassy-futures = "0.1.2"

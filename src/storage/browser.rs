@@ -14,9 +14,11 @@ use heapless::{String, Vec};
 use crate::config::{self, IMAGE_PATH_PREFIX, ImagePath, MAX_LFN_BYTES};
 
 use super::DiskError;
+use super::exfat::{Exfat, Shared};
 use super::fat::BLOCK;
 use super::geometry::{self, Format};
 use super::image::{EntryId, RawBlocks};
+use exfat_embedded::{Directory, DirectoryEntry};
 
 /// Maximum number of entries handled per folder. Extra entries are not shown.
 pub const MAX_ENTRIES: usize = 128;
@@ -43,11 +45,11 @@ pub struct Entry {
     /// Display name (LFN; non-ASCII characters become '?').
     pub name: String<NAME_LEN>,
     /// 8.3 name (used to open files and folders).
-    pub short: ShortFileName,
+    short: Option<ShortFileName>,
     pub size: u32,
     /// Read-only attribute. The image is write-protected when inserted.
     pub read_only: bool,
-    /// Position of the entry in the directory (0 for "..").
+    /// Identity within the mounted volume.
     pub id: EntryId,
 }
 
@@ -55,6 +57,8 @@ pub struct Entry {
 pub enum StorageError {
     /// No card, or the card does not respond.
     NoCard,
+    /// exFAT cannot create or resize the settings file.
+    ConfigUnavailable,
     /// Cannot be read as FAT, or a file or folder was not found.
     Fs,
 }
@@ -85,21 +89,37 @@ impl TimeSource for FixedTime {
     }
 }
 
+// Keep large exFAT directory handles only for the current path, never for 128 rows.
+#[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)]
+enum DirKey {
+    Fat(ShortFileName),
+    Exfat(Directory),
+}
+
 /// A folder opened along the way (one level of the path).
 struct PathItem {
-    short: ShortFileName,
+    key: DirKey,
     name: String<NAME_LEN>,
 }
 
 /// An image selected in a particular folder, even if the UI later navigates elsewhere.
 pub struct ImageSelection {
     pub entry: Entry,
-    folders: Vec<ShortFileName, MAX_DEPTH>,
+    folders: Vec<DirKey, MAX_DEPTH>,
 }
 
-pub struct Browser<D: BlockDevice> {
-    vm: VolumeManager<D, FixedTime>,
-    volume: Option<RawVolume>,
+// The browser is statically allocated. Keep the workspace inline on this heapless target.
+#[allow(clippy::large_enum_variant)]
+enum Volume<D: 'static> {
+    Unmounted,
+    Fat(RawVolume),
+    Exfat(Exfat<D>),
+}
+
+pub struct Browser<D: BlockDevice + 'static> {
+    vm: VolumeManager<Shared<D>, FixedTime>,
+    volume: Volume<D>,
     path: Vec<PathItem, MAX_DEPTH>,
     entries: Vec<Entry, MAX_ENTRIES>,
     /// Whether some entries were not shown because the limit was exceeded.
@@ -110,10 +130,10 @@ impl<D: BlockDevice> Browser<D>
 where
     D::Error: core::error::Error,
 {
-    pub fn new(device: D) -> Self {
+    pub fn new(device: &'static D) -> Self {
         Self {
-            vm: VolumeManager::new(device, FixedTime),
-            volume: None,
+            vm: VolumeManager::new(Shared(device), FixedTime),
+            volume: Volume::Unmounted,
             path: Vec::new(),
             entries: Vec::new(),
             truncated: false,
@@ -121,8 +141,22 @@ where
     }
 
     /// Access the block device (SD card).
-    pub fn device<R>(&self, f: impl FnOnce(&mut D) -> R) -> R {
-        self.vm.device(f)
+    pub fn device<R>(&self, f: impl FnOnce(&D) -> R) -> R {
+        self.vm.device(|d| f(d.0))
+    }
+
+    pub fn is_exfat(&self) -> bool {
+        matches!(self.volume, Volume::Exfat(_))
+    }
+
+    fn mount(&mut self) -> Result<(), StorageError> {
+        if matches!(self.volume, Volume::Unmounted) {
+            self.volume = match Exfat::probe(self.vm.device(|d| d.0))? {
+                Some(fs) => Volume::Exfat(fs),
+                None => Volume::Fat(self.vm.open_raw_volume(VolumeIdx(0))?),
+            };
+        }
+        Ok(())
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -150,36 +184,50 @@ where
     }
 
     pub fn select_image(&self, entry: Entry) -> ImageSelection {
-        ImageSelection { entry, folders: self.folders(self.path.len()) }
+        ImageSelection {
+            entry,
+            folders: self.folders(self.path.len()),
+        }
     }
 
     /// Read the original names of the selected file and its parent folders for persistence.
-    pub fn image_path(&mut self, selection: &ImageSelection, path: &mut ImagePath) -> Result<(), StorageError> {
+    pub fn image_path(
+        &mut self,
+        selection: &ImageSelection,
+        path: &mut ImagePath,
+    ) -> Result<(), StorageError> {
         path.clear();
-        path.push_str(IMAGE_PATH_PREFIX).map_err(|_| StorageError::Fs)?;
-        for (depth, short) in selection.folders.iter().enumerate() {
-            self.append_path_name(&selection.folders[..depth], path, |de| {
-                de.attributes.is_directory() && de.name == *short
+        path.push_str(IMAGE_PATH_PREFIX)
+            .map_err(|_| StorageError::Fs)?;
+        for (depth, key) in selection.folders.iter().enumerate() {
+            self.append_path_name(&selection.folders[..depth], path, |entry| {
+                if entry.kind != EntryKind::Dir {
+                    return false;
+                }
+                match key {
+                    DirKey::Fat(short) => entry.short == Some(*short),
+                    DirKey::Exfat(dir) => matches!(
+                        entry.id, EntryId::Exfat { first_cluster, .. } if first_cluster == dir.first_cluster
+                    ),
+                }
             })?;
         }
-        self.append_path_name(&selection.folders, path, |de| {
-            !de.attributes.is_directory()
-                && de.name == selection.entry.short
-                && de.entry_block.0 == selection.entry.id.dir_block
-                && de.entry_offset == selection.entry.id.dir_offset
+        self.append_path_name(&selection.folders, path, |entry| {
+            entry.id == selection.entry.id
         })
     }
 
     fn append_path_name(
         &mut self,
-        folders: &[ShortFileName],
+        folders: &[DirKey],
         path: &mut ImagePath,
-        matches: impl Fn(&DirEntry) -> bool,
+        matches: impl Fn(&Entry) -> bool,
     ) -> Result<(), StorageError> {
-        let found = self.scan_names(folders, |de, name, _| {
-            matches(de).then(|| config::append_image_name(path, name))
-        })?;
-        found.ok_or(StorageError::Fs)?.map_err(|_| StorageError::Fs)
+        self.find_unique(folders, |entry, name, _| {
+            matches(&entry).then(|| config::append_image_name(path, name))
+        })?
+        .ok_or(StorageError::Fs)?
+        .map_err(|_| StorageError::Fs)
     }
 
     /// Resolve every component of a saved image path, using the current entry for the image.
@@ -189,12 +237,14 @@ where
             None => (false, path),
         };
         let mut components = path.strip_prefix('/').unwrap_or(path).split('/').peekable();
-        let mut folders = Vec::<ShortFileName, MAX_DEPTH>::new();
+        let mut folders = Vec::<DirKey, MAX_DEPTH>::new();
         let mut ui_path = Vec::<PathItem, MAX_DEPTH>::new();
         while let Some(part) = components.next() {
             let decoded;
             let name = if encoded {
-                let Some(value) = config::decode_image_name(part) else { return Ok(None) };
+                let Some(value) = config::decode_image_name(part) else {
+                    return Ok(None);
+                };
                 decoded = value;
                 decoded.as_str()
             } else {
@@ -204,45 +254,85 @@ where
                 return Ok(None);
             }
             let folder = components.peek().is_some();
-            let entry = self.scan_names(&folders, |de, original, long| {
-                if de.attributes.is_directory() != folder {
-                    return None;
-                }
-                if original.eq_ignore_ascii_case(name) {
-                    return to_entry(de, long);
-                }
-                if encoded {
-                    return None;
-                }
-                // Legacy saves used the displayed name and accepted short names for directories.
-                to_entry(de, long).filter(|entry| {
-                    entry.name.eq_ignore_ascii_case(name)
-                        || (folder && short_name_matches(&entry.short, name))
-                })
+            let found = self.find_unique(&folders, |entry, original, dir| {
+                let legacy = !encoded
+                    && entry.short.is_some_and(|short| {
+                        entry.name.eq_ignore_ascii_case(name)
+                            || (folder && short_name_matches(&short, name))
+                    });
+                ((entry.kind == EntryKind::Dir) == folder
+                    && (original.eq_ignore_ascii_case(name) || legacy))
+                    .then_some((entry, dir))
             })?;
-            let Some(entry) = entry else { return Ok(None) };
+            let Some((entry, dir)) = found else {
+                return Ok(None);
+            };
             if !folder {
                 self.path = ui_path;
                 self.refresh()?;
                 return Ok(Some(ImageSelection { entry, folders }));
             }
-            if folders.push(entry.short).is_err() {
+            let key = dir.ok_or(StorageError::Fs)?;
+            if folders.push(key).is_err() {
                 return Ok(None);
             }
-            let _ = ui_path.push(PathItem { short: entry.short, name: entry.name });
+            let _ = ui_path.push(PathItem {
+                key,
+                name: entry.name,
+            });
         }
         Ok(None)
     }
 
     /// Find a unique match throughout the directory, including entries beyond the UI list limit.
-    fn scan_names<T>(
+    fn find_unique<T>(
         &mut self,
-        folders: &[ShortFileName],
-        mut select: impl FnMut(&DirEntry, &str, Option<&str>) -> Option<T>,
+        folders: &[DirKey],
+        mut select: impl FnMut(Entry, &str, Option<DirKey>) -> Option<T>,
     ) -> Result<Option<T>, StorageError> {
+        let mut found = None;
+        self.visit(folders, |entry, name, dir| {
+            if let Some(value) = select(entry, name, dir)
+                && found.replace(value).is_some()
+            {
+                found = None;
+                return false;
+            }
+            true
+        })?;
+        Ok(found)
+    }
+
+    fn visit(
+        &mut self,
+        folders: &[DirKey],
+        mut visitor: impl FnMut(Entry, &str, Option<DirKey>) -> bool,
+    ) -> Result<(), StorageError> {
+        self.mount()?;
+        if let Volume::Exfat(fs) = &mut self.volume {
+            let dir = match folders.last() {
+                Some(DirKey::Exfat(dir)) => Some(*dir),
+                Some(_) => return Err(StorageError::Fs),
+                None => None,
+            };
+            return fs.visit(dir, |de, name| {
+                exfat_entry(de, name)
+                    .is_none_or(|entry| visitor(entry, name, de.directory().map(DirKey::Exfat)))
+            });
+        }
+        self.scan_names(folders, |de, name, long| {
+            let dir = de.attributes.is_directory().then_some(DirKey::Fat(de.name));
+            to_entry(de, long).is_none_or(|entry| visitor(entry, name, dir))
+        })
+    }
+
+    fn scan_names(
+        &mut self,
+        folders: &[DirKey],
+        mut select: impl FnMut(&DirEntry, &str, Option<&str>) -> bool,
+    ) -> Result<(), StorageError> {
         let mut storage = [0; MAX_LFN_BYTES];
         let mut lfn = LfnBuffer::new(&mut storage);
-        let mut found = None;
         self.with_folders(folders, |vm, dir| {
             vm.iterate_dir_lfn(dir, &mut lfn, |de, long| {
                 let mut short = String::<24>::new();
@@ -250,25 +340,23 @@ where
                     let _ = write!(short, "{}", de.name);
                     short.as_str()
                 });
-                if let Some(value) = select(de, name, long)
-                    && found.replace(value).is_some()
-                {
-                    found = None;
+                if !select(de, name, long) {
                     return ControlFlow::Break(());
                 }
                 ControlFlow::Continue(())
             })
-        })?;
-        Ok(found)
+        })
     }
 
     /// Reopen the card (e.g. after reinsertion). The path returns to the root.
     pub fn reset(&mut self) {
-        if let Some(v) = self.volume.take() {
+        if let Volume::Fat(v) = self.volume {
             let _ = self.vm.close_volume(v);
         }
+        self.volume = Volume::Unmounted;
         self.path.clear();
         self.entries.clear();
+        self.truncated = false;
     }
 
     /// Move to a path like "/FLOPPY/GAMES". Stops where a component is not found.
@@ -280,7 +368,7 @@ where
             let found = self.entries.iter().position(|e| {
                 e.kind == EntryKind::Dir
                     && (e.name.eq_ignore_ascii_case(part)
-                        || short_name_matches(&e.short, part))
+                        || e.short.is_some_and(|s| short_name_matches(&s, part)))
             });
             match found {
                 Some(i) => self.enter(i)?,
@@ -301,10 +389,17 @@ where
         match entry.kind {
             EntryKind::Parent => self.leave(),
             EntryKind::Dir => {
-                let item = PathItem {
-                    short: entry.short,
-                    name: entry.name.clone(),
+                let name = entry.name.clone();
+                let key = if let Some(short) = entry.short {
+                    DirKey::Fat(short)
+                } else {
+                    let id = entry.id;
+                    self.find_unique(&self.folders(self.path.len()), |e, _, dir| {
+                        dir.filter(|_| e.id == id)
+                    })?
+                    .ok_or(StorageError::Fs)?
                 };
+                let item = PathItem { key, name };
                 if self.path.push(item).is_err() {
                     log::warn!("Folder nesting too deep");
                     return Ok(());
@@ -336,28 +431,19 @@ where
             let _ = entries.push(Entry {
                 kind: EntryKind::Parent,
                 name: String::try_from("..").unwrap_or_default(),
-                short: ShortFileName::parent_dir(),
+                short: None,
                 size: 0,
                 read_only: false,
-                id: EntryId {
+                id: EntryId::Fat {
                     dir_block: 0,
                     dir_offset: 0,
                 },
             });
         }
 
-        let mut lfn_storage = [0u8; MAX_LFN_BYTES];
-        let mut lfn = LfnBuffer::new(&mut lfn_storage);
-        self.with_current_dir(|vm, dir| {
-            vm.iterate_dir_lfn(dir, &mut lfn, |de, long| {
-                if let Some(entry) = to_entry(de, long)
-                    && entries.push(entry).is_err()
-                {
-                    truncated = true;
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            })
+        self.visit(&self.folders(self.path.len()), |entry, _, _| {
+            truncated = entries.push(entry).is_err();
+            !truncated
         })?;
 
         entries.sort_unstable_by(|a, b| sort_key(a).cmp(&sort_key(b)).then_with(|| cmp_name(a, b)));
@@ -368,6 +454,10 @@ where
 
     /// Read the file `name` (8.3 format) at the SD root into `buf`. Returns the number of bytes read.
     pub fn read_root_file(&mut self, name: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        self.mount()?;
+        if let Volume::Exfat(fs) = &mut self.volume {
+            return fs.read_config(name, buf);
+        }
         self.with_dir(0, |vm, dir| {
             let file = vm.open_file_in_dir(dir, name, Mode::ReadOnly)?;
             let mut total = 0;
@@ -388,8 +478,12 @@ where
         })
     }
 
-    /// Recreate the file `name` (8.3 format) at the SD root and write `data`.
+    /// Recreate a FAT config or overwrite an existing exFAT config in place.
     pub fn write_root_file(&mut self, name: &str, data: &[u8]) -> Result<(), StorageError> {
+        self.mount()?;
+        if let Volume::Exfat(fs) = &mut self.volume {
+            return fs.save_config(name, data);
+        }
         self.with_dir(0, |vm, dir| {
             let file = vm.open_file_in_dir(dir, name, Mode::ReadWriteCreateOrTruncate)?;
             let result = vm.write(file, data);
@@ -403,11 +497,14 @@ where
         let mut used = [0u8; 125];
         let mut mark = |name: &str| {
             let bytes = name.as_bytes();
-            if bytes.len() == 10 && bytes[..3].eq_ignore_ascii_case(b"NEW")
+            if bytes.len() == 10
+                && bytes[..3].eq_ignore_ascii_case(b"NEW")
                 && bytes[6..].eq_ignore_ascii_case(b".IMG")
                 && bytes[3..6].iter().all(u8::is_ascii_digit)
             {
-                let n = bytes[3..6].iter().fold(0usize, |n, b| n * 10 + usize::from(b - b'0'));
+                let n = bytes[3..6]
+                    .iter()
+                    .fold(0usize, |n, b| n * 10 + usize::from(b - b'0'));
                 used[n / 8] |= 1 << (n % 8);
             }
         };
@@ -419,16 +516,20 @@ where
                 let _ = write!(short, "{}", de.name);
                 mark(&short);
             }
-            None::<()>
+            true
         })?;
-        Ok((1..=999).find(|&n| used[n / 8] & (1 << (n % 8)) == 0).map(|n| n as u16))
+        Ok((1..=999)
+            .find(|&n| used[n / 8] & (1 << (n % 8)) == 0)
+            .map(|n| n as u16))
     }
 
     /// Create a new file `name` (8.3 format) in the current folder and open it for writing.
     /// Write to it incrementally with [`Self::write_open_file`] and close it with [`Self::close_created_file`].
     pub fn create_file(&mut self, name: &str) -> Result<RawFile, StorageError> {
         let depth = self.path.len();
-        self.with_dir(depth, |vm, dir| vm.open_file_in_dir(dir, name, Mode::ReadWriteCreate))
+        self.with_dir(depth, |vm, dir| {
+            vm.open_file_in_dir(dir, name, Mode::ReadWriteCreate)
+        })
     }
 
     /// Append to the file opened with [`Self::create_file`].
@@ -442,24 +543,12 @@ where
         self.refresh()
     }
 
-    /// Open the current folder, call `f`, then close what was opened.
-    fn with_current_dir<R>(
-        &mut self,
-        f: impl FnOnce(
-            &VolumeManager<D, FixedTime>,
-            RawDirectory,
-        ) -> Result<R, embedded_sdmmc::Error<D::Error>>,
-    ) -> Result<R, StorageError> {
-        let depth = self.path.len();
-        self.with_dir(depth, f)
-    }
-
     /// Open the folder at level `depth` of the current path (0 = root), call `f`, then close what was opened.
     fn with_dir<R>(
         &mut self,
         depth: usize,
         f: impl FnOnce(
-            &VolumeManager<D, FixedTime>,
+            &VolumeManager<Shared<D>, FixedTime>,
             RawDirectory,
         ) -> Result<R, embedded_sdmmc::Error<D::Error>>,
     ) -> Result<R, StorageError> {
@@ -467,30 +556,30 @@ where
         self.with_folders(&folders, f)
     }
 
-    fn folders(&self, depth: usize) -> Vec<ShortFileName, MAX_DEPTH> {
-        self.path.iter().take(depth).map(|item| item.short).collect()
+    fn folders(&self, depth: usize) -> Vec<DirKey, MAX_DEPTH> {
+        self.path.iter().take(depth).map(|item| item.key).collect()
     }
 
     fn with_folders<R>(
         &mut self,
-        folders: &[ShortFileName],
+        folders: &[DirKey],
         f: impl FnOnce(
-            &VolumeManager<D, FixedTime>,
+            &VolumeManager<Shared<D>, FixedTime>,
             RawDirectory,
         ) -> Result<R, embedded_sdmmc::Error<D::Error>>,
     ) -> Result<R, StorageError> {
-        let volume = match self.volume {
-            Some(v) => v,
-            None => {
-                let v = self.vm.open_raw_volume(VolumeIdx(0))?;
-                self.volume = Some(v);
-                v
-            }
+        self.mount()?;
+        let Volume::Fat(volume) = self.volume else {
+            return Err(StorageError::Fs);
         };
 
         let result = (|| {
             let mut dir = self.vm.open_root_dir(volume)?;
-            for short in folders {
+            for key in folders {
+                let DirKey::Fat(short) = key else {
+                    let _ = self.vm.close_dir(dir);
+                    return Err(embedded_sdmmc::Error::NotFound);
+                };
                 let child = self.vm.open_dir(dir, short);
                 let _ = self.vm.close_dir(dir);
                 dir = child?;
@@ -502,12 +591,36 @@ where
 
         if let Err(embedded_sdmmc::Error::DeviceError(_)) = &result {
             // The card may have been removed. Reopen from the volume next time.
-            if let Some(v) = self.volume.take() {
-                let _ = self.vm.close_volume(v);
-            }
+            self.volume = Volume::Unmounted;
+            let _ = self.vm.close_volume(volume);
         }
         Ok(result?)
     }
+}
+
+fn exfat_entry(de: &DirectoryEntry, original: &str) -> Option<Entry> {
+    if original.starts_with('.')
+        || original.eq_ignore_ascii_case("System Volume Information")
+        || original.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || de.valid_length != de.data_length
+        || de.first_cluster < 2
+    {
+        return None;
+    }
+    let size = u32::try_from(de.valid_length).ok()?;
+    let kind = entry_kind(de.is_directory, size)?;
+    let name = display_name(original);
+    Some(Entry {
+        kind,
+        name,
+        short: None,
+        size,
+        read_only: false,
+        id: EntryId::Exfat {
+            first_cluster: de.first_cluster,
+            contiguous: de.no_fat_chain,
+        },
+    })
 }
 
 /// Convert a directory entry to a listing entry. `None` for entries that are not shown.
@@ -525,39 +638,50 @@ fn to_entry(de: &DirEntry, long: Option<&str>) -> Option<Entry> {
         return None;
     }
 
-    let kind = if attr.is_directory() {
-        EntryKind::Dir
-    } else if de.size == BLOCK as u32 {
-        EntryKind::BootSector
-    } else {
-        EntryKind::Image(geometry::detect(de.size).filter(|f| f.supported)?)
-    };
-
-    let mut name: String<NAME_LEN> = String::new();
-    match long {
-        Some(n) => {
-            for c in n.chars() {
-                if name.push(if c.is_ascii() && !c.is_ascii_control() { c } else { '?' }).is_err() {
-                    break;
-                }
-            }
-        }
-        None => {
-            let _ = write!(name, "{}", de.name);
-        }
-    }
+    let kind = entry_kind(attr.is_directory(), de.size)?;
+    let name = long.map(display_name).unwrap_or_else(|| {
+        let mut name = String::new();
+        let _ = write!(name, "{}", de.name);
+        name
+    });
 
     Some(Entry {
         kind,
         name,
-        short: de.name,
+        short: Some(de.name),
         size: de.size,
         read_only: attr.is_read_only(),
-        id: EntryId {
+        id: EntryId::Fat {
             dir_block: de.entry_block.0,
             dir_offset: de.entry_offset,
         },
     })
+}
+
+fn entry_kind(directory: bool, size: u32) -> Option<EntryKind> {
+    if directory {
+        Some(EntryKind::Dir)
+    } else if size == BLOCK as u32 {
+        Some(EntryKind::BootSector)
+    } else {
+        geometry::detect(size)
+            .filter(|f| f.supported)
+            .map(EntryKind::Image)
+    }
+}
+
+fn display_name(original: &str) -> String<NAME_LEN> {
+    original
+        .chars()
+        .take(NAME_LEN)
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// Sort order: ".." -> folders -> files.
@@ -606,7 +730,12 @@ where
         let browser = self.try_borrow().map_err(|_| DiskError::Read)?;
         browser.device(|dev| {
             dev.read(blocks, BlockIdx(lba)).map_err(|e| {
-                log::warn!("SD cache read error (block {}, count {}): {:?}", lba, blocks.len(), e);
+                log::warn!(
+                    "SD cache read error (block {}, count {}): {:?}",
+                    lba,
+                    blocks.len(),
+                    e
+                );
                 DiskError::Read
             })
         })

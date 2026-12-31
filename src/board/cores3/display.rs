@@ -105,6 +105,19 @@ impl SpiDevice for Client {
     fn transaction(&mut self, ops: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
         self.select();
         if self.target != Target::Lcd {
+            // embedded-sdmmc reads each sector with one full-duplex operation.
+            // DMA in both directions on PSRAM can starve SPI2's TX FIFO at 40 MHz.
+            // Keep the DMA buffer on the internal RAM stack, including the dummy TX bytes.
+            if self.target == Target::HighSpeed
+                && let [Operation::TransferInPlace(bytes)] = ops
+                && bytes.len() == embedded_sdmmc::Block::LEN
+            {
+                let mut sector = [0; embedded_sdmmc::Block::LEN];
+                sector.copy_from_slice(bytes);
+                self.device.transfer_in_place(&mut sector)?;
+                bytes.copy_from_slice(&sector);
+                return Ok(());
+            }
             return self.device.transaction(ops);
         }
         let mut pin = self.shared.dc.borrow_mut();

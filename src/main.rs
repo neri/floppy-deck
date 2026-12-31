@@ -407,6 +407,8 @@ async fn main(spawner: Spawner) -> ! {
     if let Some(timeout) = system::take_reader_request() {
         reader(spawner, card, pins, panel, timeout).await;
     }
+    static CARD: StaticCell<display::Card> = StaticCell::new();
+    let card = CARD.init(card);
     static SD: StaticCell<SharedSd> = StaticCell::new();
     static IMAGE: StaticCell<RefCell<SdImage>> = StaticCell::new();
     static APP: StaticCell<Drive> = StaticCell::new();

@@ -11,7 +11,7 @@ use floppy_deck::{
     sound::{self, Event},
     storage::{
         Disk, bootsector,
-        browser::{Browser, EntryKind, MAX_ENTRIES},
+        browser::{Browser, EntryKind, MAX_ENTRIES, StorageError},
         image::{ImageDisk, MountError, RamMode},
         ramdisk::Blank,
     },
@@ -130,7 +130,7 @@ impl Drive {
         }
     }
     fn present(&self) -> bool {
-        self.cid.is_some() && self.sd.borrow().device(|d| sd::read_cid(d)) == self.cid
+        self.cid.is_some() && self.sd.borrow().device(sd::read_cid) == self.cid
     }
     pub fn mount_card(&mut self) {
         debug_assert!(self.image.borrow().mounted().is_none());
@@ -139,10 +139,10 @@ impl Drive {
         self.redraw = true;
         self.scroll = FileScroll::default();
         self.cid = None;
-        if sd.device(|card| sd::initialize(card)).is_none() {
+        if sd.device(sd::initialize).is_none() {
             return;
         }
-        let Some(cid) = sd.device(|card| sd::read_cid(card)) else {
+        let Some(cid) = sd.device(sd::read_cid) else {
             return;
         };
         self.config = defaults();
@@ -155,7 +155,7 @@ impl Drive {
             self.config.apply(&text[..n]);
         }
         if sd.go_to(&self.config.image_dir).is_err() {
-            self.page = Page::Error("Need MBR FAT16 / FAT32");
+            self.page = Page::Error("MBR FAT16/FAT32/exFAT");
             return;
         }
         self.cid = Some(cid);
@@ -183,18 +183,24 @@ impl Drive {
         );
     }
     fn save(&self) -> Result<(), &'static str> {
+        self.persist()?.ok_or("Config not saved (exFAT)")
+    }
+
+    // An absent or undersized exFAT config still permits a session-only mode change.
+    fn persist(&self) -> Result<Option<()>, &'static str> {
         if self.cid.is_none() {
-            return Ok(());
+            return Ok(Some(()));
         }
         if !self.present() {
             return Err("Card changed");
         }
         let mut text = String::new();
         self.config.write_to(&mut text);
-        self.sd
-            .borrow_mut()
-            .write_root_file(config::FILE_NAME, text.as_bytes())
-            .map_err(|_| "Settings not saved")
+        match self.sd.borrow_mut().write_root_file(config::FILE_NAME, text.as_bytes()) {
+            Ok(()) => Ok(Some(())),
+            Err(StorageError::ConfigUnavailable) => Ok(None),
+            Err(_) => Err("Settings not saved"),
+        }
     }
     fn reset_access(&mut self) {
         usb::ACTIVITY.reset();
@@ -249,16 +255,15 @@ impl Drive {
         if !self.config.ram_mode {
             self.config.write_protect = mode == DriveMode::ReadOnly;
         }
-        if let Err(err) = self.save() {
+        let saved = self.persist().inspect_err(|_| {
             (self.config.ram_mode, self.config.write_protect) = old;
-            return Err(err);
-        }
+        })?;
         self.image
             .borrow_mut()
             .apply_switches(self.config.ram_mode, self.config.write_protect);
         self.reset_access();
         self.page = Page::Drive;
-        Ok(())
+        saved.ok_or("Config not saved (exFAT)")
     }
 
     // Floppy media can be changed locally even when the host has requested
@@ -361,7 +366,7 @@ impl Drive {
                     self.mount_card();
                     if self.cid.is_none() {
                         if self.page == Page::Drive {
-                            self.page = Page::Error("Check microSD / FAT");
+                            self.page = Page::Error("Check microSD / FAT / exFAT");
                         }
                         return Ok(());
                     }
@@ -421,6 +426,7 @@ impl Drive {
                 );
                 self.page = Page::Info;
             }
+            New if self.sd.borrow().is_exfat() => return Err("No creation on exFAT"),
             New => self.page = Page::Formats,
             ChooseFormat(blank) => {
                 let i = self.sd.borrow_mut().next_image_number()
@@ -705,7 +711,7 @@ impl Drive {
                             sd.entries(),
                             &self.scroll,
                             mounted.map(|d| d.id),
-                            !sd.truncated() && sd.entries().len() < MAX_ENTRIES,
+                            !sd.is_exfat() && !sd.truncated() && sd.entries().len() < MAX_ENTRIES,
                         );
                     }
                     Page::Menu => v.drive_menu(

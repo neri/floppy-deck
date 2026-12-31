@@ -18,11 +18,11 @@ pub trait RawBlocks {
     fn write_block(&self, lba: u32, buf: &[u8; BLOCK]) -> Result<(), DiskError>;
 }
 
-/// Position of an entry in a directory. Used to identify the inserted image in the listing.
+/// FAT directory position or exFAT stream identity for a non-empty image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EntryId {
-    pub dir_block: u32,
-    pub dir_offset: u32,
+pub enum EntryId {
+    Fat { dir_block: u32, dir_offset: u32 },
+    Exfat { first_cluster: u32, contiguous: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,18 +139,8 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
     /// Bypasses embedded-sdmmc's block cache, so the latest contents can be read even right after
     /// being rewritten over USB.
     pub fn read_file_head(&self, id: EntryId, buf: &mut [u8; BLOCK]) -> Result<(), MountError> {
-        let reader = Reader(self.sd);
-        let mut dir = [0u8; BLOCK];
-        reader.read_block(id.dir_block, &mut dir).map_err(|_| MountError::Io)?;
-        let o = id.dir_offset as usize;
-        let raw = dir.get(o..o + 32).ok_or(MountError::Fat(FatError::BrokenChain))?;
-        let cluster = fat::first_cluster(raw);
-        let layout = fat::read_layout(&reader).map_err(MountError::Fat)?;
-        if cluster < 2 || cluster >= layout.cluster_count + 2 {
-            return Err(MountError::Fat(FatError::BrokenChain));
-        }
-        let block = layout.data_start + (cluster - 2) * layout.sectors_per_cluster;
-        reader.read_block(block, buf).map_err(|_| MountError::Io)
+        let extents = self.raw_extents(id, BLOCK as u32)?;
+        Reader(self.sd).read_block(extents[0].first_block, buf).map_err(|_| MountError::Io)
     }
 
     pub fn mounted(&self) -> Option<&MountedImage> {
@@ -236,16 +226,21 @@ impl<R: RawBlocks + 'static> ImageDisk<R> {
     }
 
     fn raw_extents(&self, id: EntryId, size: u32) -> Result<Vec<Extent, MAX_EXTENTS>, MountError> {
-        // Read the directory entry directly to get the starting cluster
         let reader = Reader(self.sd);
-        let mut dir = [0u8; BLOCK];
-        reader.read_block(id.dir_block, &mut dir).map_err(|_| MountError::Io)?;
-        let o = id.dir_offset as usize;
-        let raw = dir.get(o..o + 32).ok_or(MountError::Fat(FatError::BrokenChain))?;
-        let cluster = fat::first_cluster(raw);
-
         let layout = fat::read_layout(&reader).map_err(MountError::Fat)?;
-        fat::file_extents(&reader, &layout, cluster, size).map_err(MountError::Fat)
+        let exfat = layout.kind == fat::FatKind::Exfat;
+        let (cluster, contiguous) = match id {
+            EntryId::Fat { dir_block, dir_offset } if !exfat => {
+                let mut dir = [0; BLOCK];
+                reader.read_block(dir_block, &mut dir).map_err(|_| MountError::Io)?;
+                let o = dir_offset as usize;
+                let raw = dir.get(o..o + 32).ok_or(MountError::Fat(FatError::BrokenChain))?;
+                (fat::first_cluster(raw), false)
+            }
+            EntryId::Exfat { first_cluster, contiguous } if exfat => (first_cluster, contiguous),
+            _ => return Err(MountError::Fat(FatError::UnsupportedFs)),
+        };
+        fat::file_extents(&reader, &layout, cluster, size, contiguous).map_err(MountError::Fat)
     }
 
     fn clear_cache(&mut self) {

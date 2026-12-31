@@ -1,7 +1,7 @@
 //! Reading and writing the config file `FLPDECK.CFG` (at the SD root) (hardware independent).
 //!
 //! Text with one `key=value` per line. Everything from `#` to the end of the line is a comment. Unknown keys are ignored.
-//! If the file is missing, defaults are used, and the file is created when a setting changes.
+//! If the file is missing, defaults are used, and only FAT16/FAT32 can create it on save.
 
 use core::fmt::Write;
 
